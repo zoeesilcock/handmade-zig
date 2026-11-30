@@ -14,17 +14,6 @@ const sampling_spheres = @import("sampling_spheres_generated.zig");
 const debug_interface = @import("debug_interface.zig");
 const std = @import("std");
 
-// TODO:
-//
-// 1) Flood fill the voxel so that portions that didn't get sampled get filled in from nearby samples (basically
-// a filter pass over the voxel).
-//
-// 2) Fix the voxel centering so that the lighting hot region is always nearby to the camera so we don't see unlit
-// areas like we do now.
-//
-// 3) Develop an effective encoding for normals and colors that does not produce flickering artifacts in the
-// test sampler.
-
 var global_config = &@import("config.zig").global_config;
 
 // Types.
@@ -81,6 +70,8 @@ pub const MAX_LIGHT_OCCLUDER_COUNT = 2 * 8192;
 pub const MAX_LIGHT_INTENSITY: f32 = 10.0;
 
 const TEST_EDGE_COLORING = false;
+const TEST_CAST = true;
+const TEST_SPHERE = false;
 
 const SLOW = shared.SLOW;
 
@@ -104,9 +95,7 @@ pub const LightingSolution = struct {
 
     debug_box_draw_depth: u32,
 
-    max_work_count: u32,
-    works: [*]LightingWork = undefined, // 256.
-    accumulated_pps: [*]Color3 = undefined, // LIGHT_DATA_WIDTH * 6.
+    works: [*]LightingWork = undefined,
 
     update_debug_lines: bool,
     debug_probe_index: u32,
@@ -119,9 +108,6 @@ pub const LightingSolution = struct {
     accumulating: bool = false,
 
     sampling_spheres: [*]LightSamplingSphere,
-
-    light_probe_count: u32,
-    light_probe_position: [*]Vector3,
 
     voxel_min_corner_large: Vector3,
     voxel_min_corner_hot: Vector3,
@@ -142,14 +128,17 @@ pub const LightingSolution = struct {
 
 const LightingWork = extern struct {
     solution: *LightingSolution,
-    first_light_probe_index: u32,
-    one_past_last_light_probe_index: u32,
+    commands: *RenderCommands,
+
+    voxel_x: u32,
+    sample_point_entropy: u32,
+    light_point_entropy: u32,
 
     total_casts_initiated: u32 = 0, // Number of attempts to raycast from a point.
     total_partitions_tested: u32 = 0, // Number of partition boxes checked.
     total_partition_leaves_used: u32 = 0, // Number of partition boxes used as leaves.
     total_leaves_tested: u32 = 0, // Number of leaf boxes checked.
-    big_pad: [32]u8 = undefined,
+    big_pad: [20]u8 = undefined,
 };
 
 const LightNode = struct {
@@ -511,29 +500,6 @@ fn getVoxelCenterPosition(solution: *LightingSolution, index: Vector3i) Vector3 
     return result;
 }
 
-fn getIrradiance(
-    light_color: Color3,
-    light_normal_encoded: Vector3,
-    reflection_normal: Vector3,
-    sample_normal: Vector3,
-) Color3 {
-    var result: Color3 = .new(0, 0, 0);
-    var light_normal: Vector3 = light_normal_encoded.scaledTo(2).minus(.new(1.0, 1.0, 1.0));
-
-    const specular_mix: f32 = 0.5;
-    const specular_coefficient: f32 = specular_mix;
-    const diffuse_coefficient: f32 = 1.0 - specular_mix;
-
-    const light_direction_coefficient: f32 = math.clampf01(light_normal.dotProduct(sample_normal));
-    if (light_direction_coefficient > 0) {
-        const reflection_coefficient: f32 = math.clampf01(light_normal.dotProduct(reflection_normal));
-        result = light_color.scaledTo(diffuse_coefficient * light_direction_coefficient)
-            .plus(light_color.scaledTo(specular_coefficient * reflection_coefficient));
-    }
-
-    return result;
-}
-
 fn triLerp(comptime T: type, comptime field: []const u8, index: u32, cells: [2][2][2]*LightVoxelCell, uvw: Vector3) T {
     const result: T = @field(cells[0][0][0], field)[index].lerp(@field(cells[0][0][1], field)[index], uvw.x()).lerp(
         @field(cells[0][1][0], field)[index].lerp(@field(cells[0][1][1], field)[index], uvw.x()),
@@ -605,217 +571,292 @@ fn computeVoxelIrradianceAt(
         uvw.y(),
     ), uvw.z());
 
+    // {
+    //     var result: Color3 = .new(0, 0, 0);
+    //     var light_normal: Vector3 = light_normal_encoded.scaledTo(2).minus(.new(1.0, 1.0, 1.0));
+    //
+    //     const specular_mix: f32 = 0.5;
+    //     const specular_coefficient: f32 = specular_mix;
+    //     const diffuse_coefficient: f32 = 1.0 - specular_mix;
+    //
+    //     const light_direction_coefficient: f32 = math.clampf01(light_normal.dotProduct(sample_normal));
+    //     if (light_direction_coefficient > 0) {
+    //         const reflection_coefficient: f32 = math.clampf01(light_normal.dotProduct(reflection_normal));
+    //         result = light_color.scaledTo(diffuse_coefficient * light_direction_coefficient)
+    //             .plus(light_color.scaledTo(specular_coefficient * reflection_coefficient));
+    //     }
+    //
+    //     return result;
+    // }
+
     return result;
 }
 
-pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *anyopaque) callconv(.c) void {
-    TimedBlock.beginFunction(@src(), .ComputeLightPropagation);
-    defer TimedBlock.endFunction(@src(), .ComputeLightPropagation);
-
-    _ = queue;
-    const work: *LightingWork = @ptrCast(@alignCast(data));
+fn fullCast(
+    work: *LightingWork,
+    cell: *LightVoxelCell,
+    voxel_center_position: Vector3,
+    entropy_index: u32,
+) void {
     const solution: *LightingSolution = work.solution;
-    const first_light_probe_index: u32 = work.first_light_probe_index;
-    const one_past_last_light_probe_index: u32 = work.one_past_last_light_probe_index;
+    // const commands: *RenderCommands = work.commands;
 
-    var series: random.Series = solution.series;
-    const sample_point_entropy: u32 = series.randomInt();
-    // const light_point_entropy: u32 = series.randomInt();
-
-    // TOOD: Make this procedurla in some way, since we don\t want to add moonlight in areas that aren't outside.
+    // TOOD: Make this procedural in some way, since we don't want to add moonlight in areas that aren't outside.
     const moon_color: Color3 = Color3.new(0.1, 0.8, 1.0).scaledTo(3);
     const moon_position: Vector3 = .new(0, 0, 1000);
 
-    var light_probe_index: u32 = first_light_probe_index; // Light point index 0 is never used.
-    while (light_probe_index < one_past_last_light_probe_index) : (light_probe_index += 1) {
-        const light_probe_position: Vector3 = solution.light_probe_position[light_probe_index];
-        const ray_origin: V3_4x = .fromVector3(light_probe_position);
+    // TODO: We should probably ask for places other than the pure center of the voxel.
+    const light_probe_position: Vector3 = voxel_center_position;
+    const ray_origin: V3_4x = .fromVector3(light_probe_position);
 
-        if (INTERNAL) {
-            if (light_probe_index == solution.debug_probe_index) {
-                pushDebugLine(solution, light_probe_position, light_probe_position.plus(.new(1, 0, 0)), .new(1, 0, 0, 1));
-                pushDebugLine(solution, light_probe_position, light_probe_position.plus(.new(0, 1, 0)), .new(0, 1, 0, 1));
-                pushDebugLine(solution, light_probe_position, light_probe_position.plus(.new(0, 0, 1)), .new(0, 0, 1, 1));
-            }
-        }
-
-        const direction_sample_index: u32 = light_probe_index + sample_point_entropy & LIGHT_SAMPLING_SPHERE_MASK;
-        const sampling_sphere: *LightSamplingSphere = &solution.sampling_spheres[direction_sample_index];
-        const ray_bundle_count: u32 = sampling_sphere.sample_direction.len;
-        // const ray_weight: f32 = 1 / (@as(f32, @floatFromInt(ray_bundle_count)) * 4);
-
-        // const n_closest_lights: [8]*LightingBox = undefined;
-        //findClosestLights(&n_closest_lights);
-        // const bias_towards_light: *LightingBox = n_closest_lights[light_probe_index + light_point_entropy & 7];
-        const bias_towards_light: *LightingBox = getLightLeafForPosition(solution, light_probe_position, false);
-
-        // TODO: Actually pick four random points on the light volume.
-        const point_on_light: V3_4x = .fromVector3(bias_towards_light.position);
-        var ray_direction: V3_4x = point_on_light.minus(ray_origin).approxNormalizeOrZero();
-
-        var ray_bundle_index: u32 = 0;
-        // TODO: Add padding and increase by one to account for the extra slot used by the light bias.
-        while (ray_bundle_index < ray_bundle_count) : (ray_bundle_index += 1) {
-            const ray: RaycastResult = raycast(work, ray_origin, ray_direction, false);
-            const t_hit: Bool_4x = @as(F32_4x, @splat(std.math.floatMax(f32))) != ray.t_ray;
-
-            var sub_ray: u32 = 0;
-            while (sub_ray < 4) : (sub_ray += 1) {
-                const hit: bool = @as([4]bool, t_hit)[sub_ray];
-
-                if (INTERNAL) {
-                    if (light_probe_index == solution.debug_probe_index) {
-                        const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
-                        pushDebugLine(
-                            solution,
-                            light_probe_position,
-                            if (hit)
-                                ray.position.getComponent(sub_ray)
-                            else
-                                light_probe_position.plus(sample_direction.scaledTo(0.25)),
-                            if (hit) .new(0, 1, 1, 1) else .new(1, 1, 0, 1),
-                        );
-                    }
-                }
-
-                var transfer_pps: Color3 = .zero();
-                const emission_direction: Vector3 = ray_direction.getComponent(sub_ray).negated();
-                var probe_sample_position: Vector3 = moon_position;
-                var this_light_falloff: f32 = 0;
-
-                if (hit) {
-                    probe_sample_position = ray.position.getComponent(sub_ray);
-                    const probe_sample_normal: Vector3 = ray.normal.getComponent(sub_ray);
-                    const sample_reflection_color: Vector3 = ray.reflection_color.getComponent(sub_ray);
-                    const emission: f32 = @as([4]f32, ray.emission)[sub_ray];
-
-                    const reflection_falloff: f32 = (1.0 - emission) *
-                        math.clampf01(probe_sample_normal.dotProduct(emission_direction));
-
-                    const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
-                    const light_sample: Color3 = computeVoxelIrradianceAt(
-                        solution,
-                        probe_sample_position,
-                        probe_sample_normal,
-                        sample_direction,
-                    );
-                    transfer_pps = light_sample.hadamardProduct(sample_reflection_color.toColor3())
-                        .scaledTo(reflection_falloff).plus(
-                        sample_reflection_color.toColor3().scaledTo(emission),
-                    );
-                    this_light_falloff = 0.05;
-                } else {
-                    transfer_pps = moon_color.scaledTo(math.clampf01(emission_direction.z()));
-                    this_light_falloff = 0;
-                }
-
-                const oct_offset = getOctahedralOffset(emission_direction.negated());
-                const light_distance: f32 = @as([4]f32, ray.t_ray)[sub_ray];
-                spamVoxel(
-                    solution,
-                    light_probe_position,
-                    transfer_pps,
-                    light_distance,
-                    oct_offset,
-                    false,
-                );
-            }
-
-            ray_direction = sampling_sphere.sample_direction[ray_bundle_index];
+    var debug_this: bool = false;
+    if (false) {
+        debug_this = true;
+        if (debug_this) {
+            pushDebugLine(solution, light_probe_position, light_probe_position.plus(.new(1, 0, 0)), .new(1, 0, 0, 1));
+            pushDebugLine(solution, light_probe_position, light_probe_position.plus(.new(0, 1, 0)), .new(0, 1, 0, 1));
+            pushDebugLine(solution, light_probe_position, light_probe_position.plus(.new(0, 0, 1)), .new(0, 0, 1, 1));
         }
     }
 
-    solution.series = series;
+    const direction_sample_index: u32 = entropy_index & LIGHT_SAMPLING_SPHERE_MASK;
+    const sampling_sphere: *LightSamplingSphere = &solution.sampling_spheres[direction_sample_index];
+    const ray_bundle_count: u32 = sampling_sphere.sample_direction.len;
+    // const ray_weight: f32 = 1 / (@as(f32, @floatFromInt(ray_bundle_count)) * 4);
+
+    // const n_closest_lights: [8]*LightingBox = undefined;
+    //findClosestLights(&n_closest_lights);
+    // const bias_towards_light: *LightingBox = n_closest_lights[light_probe_index + work.light_point_entropy & 7];
+    const bias_towards_light: *LightingBox = getLightLeafForPosition(solution, light_probe_position, false);
+
+    // TODO: Actually pick four random points on the light volume.
+    const point_on_light: V3_4x = .fromVector3(bias_towards_light.position);
+    var ray_direction: V3_4x = point_on_light.minus(ray_origin).approxNormalizeOrZero();
+
+    var ray_bundle_index: u32 = 0;
+    // TODO: Add padding and increase by one to account for the extra slot used by the light bias.
+    while (ray_bundle_index < ray_bundle_count) : (ray_bundle_index += 1) {
+        const ray: RaycastResult = raycast(work, ray_origin, ray_direction, false);
+        const t_hit: Bool_4x = @as(F32_4x, @splat(std.math.floatMax(f32))) != ray.t_ray;
+
+        var sub_ray: u32 = 0;
+        while (sub_ray < 4) : (sub_ray += 1) {
+            const hit: bool = @as([4]bool, t_hit)[sub_ray];
+
+            if (false) {
+                if (debug_this) {
+                    const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
+                    pushDebugLine(
+                        solution,
+                        light_probe_position,
+                        if (hit)
+                            ray.position.getComponent(sub_ray)
+                        else
+                            light_probe_position.plus(sample_direction.scaledTo(0.25)),
+                        if (hit) .new(0, 1, 1, 1) else .new(1, 1, 0, 1),
+                    );
+                }
+            }
+
+            var transfer_pps: Color3 = .zero();
+            const emission_direction: Vector3 = ray_direction.getComponent(sub_ray).negated();
+            var probe_sample_position: Vector3 = moon_position;
+            var this_light_falloff: f32 = 0;
+
+            if (hit) {
+                probe_sample_position = ray.position.getComponent(sub_ray);
+                const probe_sample_normal: Vector3 = ray.normal.getComponent(sub_ray);
+                const sample_reflection_color: Vector3 = ray.reflection_color.getComponent(sub_ray);
+                const emission: f32 = @as([4]f32, ray.emission)[sub_ray];
+
+                const reflection_falloff: f32 = (1.0 - emission) *
+                    math.clampf01(probe_sample_normal.dotProduct(emission_direction));
+
+                const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
+                const light_sample: Color3 = computeVoxelIrradianceAt(
+                    solution,
+                    probe_sample_position,
+                    probe_sample_normal,
+                    sample_direction,
+                );
+                transfer_pps = light_sample.hadamardProduct(sample_reflection_color.toColor3())
+                    .scaledTo(reflection_falloff).plus(
+                    sample_reflection_color.toColor3().scaledTo(emission),
+                );
+                this_light_falloff = 0.05;
+            } else {
+                transfer_pps = moon_color.scaledTo(math.clampf01(emission_direction.z()));
+                this_light_falloff = 0;
+            }
+
+            const oct_offset = getOctahedralOffset(emission_direction.negated());
+            const light_distance: f32 = @as([4]f32, ray.t_ray)[sub_ray];
+            updateVoxel(cell, oct_offset, solution.t_update_blend, transfer_pps, light_distance);
+        }
+
+        ray_direction = sampling_sphere.sample_direction[ray_bundle_index];
+    }
 }
 
-fn computLightPropagation(
-    solution: *LightingSolution,
-    lighting_queue: *shared.PlatformWorkQueue,
-) void {
-    var work_count: u32 = 0;
-    var works: [*]LightingWork = solution.works;
+pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *anyopaque) callconv(.c) void {
+    _ = queue;
 
-    if (false) {
-        const probes_per_work: u32 = 256;
-        var done: bool = false;
+    TimedBlock.beginFunction(@src(), .ComputeLightPropagation);
+    defer TimedBlock.endFunction(@src(), .ComputeLightPropagation);
 
-        var work_index: u32 = 0;
-        while (work_index < solution.max_work_count) : (work_index += 1) {
-            const work = &works[work_count];
-            work_count += 1;
+    const work: *LightingWork = @ptrCast(@alignCast(data));
+    const solution: *LightingSolution = work.solution;
+    const commands: *RenderCommands = work.commands;
 
-            std.debug.assert((@intFromPtr(work) & 63) == 0);
+    const hot_dimension: u32 = LIGHT_LOOKUP_VOXEL_DIM;
+    const oct_color_dimension: u32 = LIGHT_COLOR_LOOKUP_SQUARE_DIM;
+    const oct_depth_dimension: u32 = LIGHT_DEPTH_LOOKUP_SQUARE_DIM;
 
-            memory.zeroStruct(LightingWork, work);
+    // var series: random.Series = solution.series;
+    // const sample_point_entropy: u32 = work.sample_point_entropy;
+    // const light_point_entropy: u32 = work.light_point_entropy;
+    // solution.series = series;
 
-            work.solution = solution;
-            work.first_light_probe_index = work_index * probes_per_work;
-            work.one_past_last_light_probe_index = work.first_light_probe_index + probes_per_work;
-            if (work.one_past_last_light_probe_index > solution.light_probe_count) {
-                work.one_past_last_light_probe_index = solution.light_probe_count;
-                done = true;
+    const z: u32 = work.voxel_x;
+    var y: u32 = 0;
+    while (y < hot_dimension) : (y += 1) {
+        var x: u32 = 0;
+        while (x < hot_dimension) : (x += 1) {
+            const hot_z: u32 = solution.hot_corner_i.z() + z;
+            const hot_y: u32 = solution.hot_corner_i.y() + y;
+            const hot_x: u32 = solution.hot_corner_i.x() + x;
+            const cell: *LightVoxelCell = &solution.cells[hot_z][hot_y][hot_x];
+
+            const voxel_center_position: Vector3 = Vector3.newU(x, y, z).plus(.splat(0.5));
+            const box_center_position: Vector3 = solution.voxel_min_corner_hot.plus(
+                voxel_center_position.hadamardProduct(solution.voxel_cell_dimension),
+            );
+            const entropy_index: u32 = z * hot_dimension + y + work.sample_point_entropy;
+
+            if (false) {
+                if (isInDebugVoxDim(x, hot_dimension) and
+                    isInDebugVoxDim(y, hot_dimension) and
+                    isInDebugVoxDim(z, hot_dimension))
+                {
+                    const box_radius: Vector3 = Vector3.new(1, 1, 1).scaledTo(0.1);
+                    pushDebugBox(
+                        solution,
+                        box_center_position.minus(box_radius),
+                        box_center_position.plus(box_radius),
+                        .new(1, 1, 1, 1),
+                    );
+                }
             }
 
-            if (work.first_light_probe_index == 0) {
-                work.first_light_probe_index = 1;
+            if (TEST_CAST) {
+                testCast(solution, cell, box_center_position);
+            } else if (TEST_SPHERE) {
+                testSphere(solution, cell, box_center_position);
+            } else {
+                fullCast(work, cell, box_center_position, entropy_index);
             }
-            shared.platform.addQueueEntry(lighting_queue, &computeLightPropagationWork, work);
 
-            if (done) {
-                break;
+            var ty: u32 = 1;
+            while (ty < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1)) : (ty += 1) {
+                const element_index_color: u32 =
+                    voxelOffset(x, y, z, 1, ty, hot_dimension, oct_color_dimension);
+                const element_index_depth: u32 =
+                    voxelOffset(x, y, z, 1, ty, hot_dimension, oct_depth_dimension);
+
+                const dest_color: [*]align(1) V3_4x = @ptrCast(&commands.light_voxel_color[element_index_color]);
+                const dest_depth: [*]align(1) F32_4x = @ptrCast(&commands.light_voxel_depth[element_index_depth]);
+
+                var tx4: u32 = 0;
+                while (tx4 < ((LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2) / 4)) : (tx4 += 1) {
+                    var light_color: V3_4x = .splat(@splat(0));
+                    var light_depth: F32_4x = @splat(0);
+                    const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty][tx4];
+
+                    var sy: u32 = 0;
+                    while (sy < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2)) : (sy += 1) {
+                        var sx: u32 = 0;
+                        while (sx < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2)) : (sx += 1) {
+                            const weight: F32_4x = weights.weights[sy][sx];
+                            light_color =
+                                light_color.plus(
+                                    V3_4x.fromColor3(cell.light_color[sy + 1][sx + 1]).scaledToV(weight),
+                                );
+                            light_depth += weight * @as(F32_4x, @splat(cell.light_depth[sy + 1][sx + 1]));
+                        }
+                    }
+
+                    light_color = light_color.transpose();
+
+                    dest_color[tx4] = light_color;
+                    dest_depth[tx4] = light_depth;
+                }
+            }
+
+            // TODO: Verify that the copies work properly with the testSphere, etc.
+
+            const n: u32 = LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1;
+            const row0_start: u32 = voxelOffset(x, y, z, 0, 0, hot_dimension, oct_color_dimension);
+            const row1_start: u32 = voxelOffset(x, y, z, 0, 1, hot_dimension, oct_color_dimension);
+            const row_n0_start: u32 = voxelOffset(x, y, z, 0, n, hot_dimension, oct_color_dimension);
+            const row_n1_start: u32 = voxelOffset(x, y, z, 0, n - 1, hot_dimension, oct_color_dimension);
+
+            var tx: u32 = 1;
+            while (tx < n) : (tx += 1) {
+                var c0: Color3 = commands.light_voxel_color[row1_start + n - tx];
+                var c1: Color3 = commands.light_voxel_color[row_n1_start + n - tx];
+
+                if (TEST_EDGE_COLORING) {
+                    c0 = .new(1, 0, 0);
+                    c1 = .new(0, 1, 0);
+                }
+
+                commands.light_voxel_color[row0_start + tx] = c0;
+                commands.light_voxel_color[row_n0_start + tx] = c1;
+            }
+
+            ty = 1;
+            while (ty < n) : (ty += 1) {
+                const col0_start: u32 = voxelOffset(x, y, z, 0, ty, hot_dimension, oct_color_dimension);
+                const col1_start: u32 = voxelOffset(x, y, z, 1, n - ty, hot_dimension, oct_color_dimension);
+                const col_n0_start: u32 = voxelOffset(x, y, z, n, ty, hot_dimension, oct_color_dimension);
+                const col_n1_start: u32 = voxelOffset(x, y, z, n - 1, n - ty, hot_dimension, oct_color_dimension);
+                var c0: Color3 = commands.light_voxel_color[col1_start];
+                var c1: Color3 = commands.light_voxel_color[col_n1_start];
+
+                if (TEST_EDGE_COLORING) {
+                    c0 = .new(1, 1, 0);
+                    c1 = .new(0, 1, 1);
+                }
+
+                commands.light_voxel_color[col0_start] = c0;
+                commands.light_voxel_color[col_n0_start] = c1;
+            }
+
+            commands.light_voxel_color[voxelOffset(x, y, z, 0, 0, hot_dimension, oct_color_dimension)] =
+                commands.light_voxel_color[voxelOffset(x, y, z, n - 1, n - 1, hot_dimension, oct_color_dimension)];
+
+            commands.light_voxel_color[voxelOffset(x, y, z, n, 0, hot_dimension, oct_color_dimension)] =
+                commands.light_voxel_color[voxelOffset(x, y, z, 1, n - 1, hot_dimension, oct_color_dimension)];
+
+            commands.light_voxel_color[voxelOffset(x, y, z, 0, n, hot_dimension, oct_color_dimension)] =
+                commands.light_voxel_color[voxelOffset(x, y, z, n - 1, 1, hot_dimension, oct_color_dimension)];
+
+            commands.light_voxel_color[voxelOffset(x, y, z, n, n, hot_dimension, oct_color_dimension)] =
+                commands.light_voxel_color[voxelOffset(x, y, z, 1, 1, hot_dimension, oct_color_dimension)];
+
+            if (false) {
+                commands.light_voxel_color[voxelOffset(x, y, z, 3, 3, hot_dimension, oct_color_dimension)] = .new(1, 0, 0);
+                commands.light_voxel_color[voxelOffset(x, y, z, 4, 3, hot_dimension, oct_color_dimension)] = .new(0, 1, 0);
+                commands.light_voxel_color[voxelOffset(x, y, z, 5, 3, hot_dimension, oct_color_dimension)] = .new(0, 0, 1);
+                commands.light_voxel_color[voxelOffset(x, y, z, 3, 4, hot_dimension, oct_color_dimension)] = .new(1, 1, 0);
+                commands.light_voxel_color[voxelOffset(x, y, z, 4, 4, hot_dimension, oct_color_dimension)] = .new(0, 0, 0);
+                commands.light_voxel_color[voxelOffset(x, y, z, 5, 4, hot_dimension, oct_color_dimension)] = .new(1, 0, 1);
+                commands.light_voxel_color[voxelOffset(x, y, z, 3, 5, hot_dimension, oct_color_dimension)] = .new(0.5, 1, 0);
+                commands.light_voxel_color[voxelOffset(x, y, z, 4, 5, hot_dimension, oct_color_dimension)] = .new(1, 0.5, 1);
+                commands.light_voxel_color[voxelOffset(x, y, z, 5, 5, hot_dimension, oct_color_dimension)] = .new(0, 0.5, 1);
             }
         }
-        shared.platform.completeAllQueuedWork(lighting_queue);
-        std.debug.assert(done == true);
-    } else {
-        const work = &works[work_count];
-        work_count += 1;
-        work.* = .{
-            .solution = solution,
-            .first_light_probe_index = 1,
-            .one_past_last_light_probe_index = solution.light_probe_count,
-        };
-        computeLightPropagationWork(lighting_queue, work);
     }
-
-    var total_casts_initiated: u32 = 0;
-    var total_partitions_tested: u32 = 0;
-    var total_partition_leaves_used: u32 = 0;
-    var total_leaves_tested: u32 = 0;
-
-    var work_index: u32 = 0;
-    while (work_index < work_count) : (work_index += 1) {
-        const work = &works[work_index];
-        total_casts_initiated += work.total_casts_initiated;
-        total_partitions_tested += work.total_partitions_tested;
-        total_partition_leaves_used += work.total_partition_leaves_used;
-        total_leaves_tested += work.total_leaves_tested;
-    }
-
-    var partitions_per_cast: f32 =
-        @floatCast(@as(f64, @floatFromInt(total_partitions_tested)) / @as(f64, @floatFromInt(total_casts_initiated)));
-    var leaves_per_cast: f32 =
-        @floatCast(@as(f64, @floatFromInt(total_leaves_tested)) / @as(f64, @floatFromInt(total_casts_initiated)));
-    var partitions_per_leaf: f32 =
-        @floatCast(@as(f64, @floatFromInt(total_partitions_tested)) / @as(f64, @floatFromInt(total_leaves_tested)));
-
-    DebugInterface.debugBeginDataBlock(@src(), "Lighting");
-    {
-        DebugInterface.debugUIHUD(@src(), .Lighting);
-        DebugInterface.debugValue(@src(), &global_config.Lighting_ShowProbes, "Lighting_ShowProbes");
-
-        DebugInterface.debugValue(@src(), &solution.box_count, "BoxCount");
-        DebugInterface.debugValue(@src(), &solution.light_probe_count, "LightProbeCount");
-
-        DebugInterface.debugValue(@src(), &total_casts_initiated, "TotalCastsInitiated");
-        DebugInterface.debugValue(@src(), &total_partitions_tested, "TotalPartitionsTested");
-        DebugInterface.debugValue(@src(), &total_partition_leaves_used, "TotalPartitionLeavesUsed");
-        DebugInterface.debugValue(@src(), &total_leaves_tested, "TotalLeavesTested");
-        DebugInterface.debugValue(@src(), &partitions_per_cast, "PartitionsPerCast");
-        DebugInterface.debugValue(@src(), &leaves_per_cast, "LeavesPerCast");
-        DebugInterface.debugValue(@src(), &partitions_per_leaf, "PartitionsPerLeaf");
-    }
-    DebugInterface.debugEndDataBlock(@src());
 }
 
 fn splitBox(
@@ -1009,21 +1050,6 @@ fn buildDiffuseLightMaps(solution: *LightingSolution) void {
     }
 }
 
-pub fn initLighting(solution: *LightingSolution, arena: *MemoryArena, fundamental_unit: f32) void {
-    solution.series = .seed(1234, null, null, null);
-    solution.max_work_count = 256;
-    solution.works = arena.pushArray(solution.max_work_count, LightingWork, .aligned(64, true), @src());
-    solution.accumulated_pps = arena.pushArray(6 * LIGHT_DATA_WIDTH, Color3, .aligned(64, true), @src());
-    solution.sampling_spheres = &sampling_spheres.light_sampling_sphere_table;
-
-    solution.voxel_cell_dimension = .splat(fundamental_unit);
-    solution.inverse_voxel_cell_dimension = solution.voxel_cell_dimension.divideFByMe(1);
-
-    solution.update_debug_lines = true;
-
-    buildDiffuseLightMaps(solution);
-}
-
 fn blockCopyVoxel(solution: *LightingSolution, delta_voxel: Vector3i) void {
     if (false) {
         const zero_cell: LightVoxelCell = .{};
@@ -1131,6 +1157,186 @@ fn blockCopyVoxel(solution: *LightingSolution, delta_voxel: Vector3i) void {
     }
 }
 
+fn updateVoxel(
+    cell: *LightVoxelCell,
+    t_offset: Vector2u,
+    t_update_blend: f32,
+    light_color: Color3,
+    light_depth: f32,
+) void {
+    cell.light_color[t_offset.y()][t_offset.x()] =
+        cell.light_color[t_offset.y()][t_offset.x()].lerp(light_color, t_update_blend);
+    cell.light_depth[t_offset.y()][t_offset.x()] =
+        math.lerpf(cell.light_depth[t_offset.y()][t_offset.x()], light_depth, t_update_blend);
+}
+
+fn directionFromTxTy(tx: u32, ty: u32) Vector3 {
+    var o_xy: Vector2 = .new(
+        @as(f32, @floatFromInt(tx - 1)) / @as(f32, @floatFromInt(LIGHT_COLOR_LOOKUP_SQUARE_DIM - 3)),
+        @as(f32, @floatFromInt(ty - 1)) / @as(f32, @floatFromInt(LIGHT_COLOR_LOOKUP_SQUARE_DIM - 3)),
+    );
+    o_xy = o_xy.scaledTo(2).minus(.new(1, 1));
+
+    const sample_direction: Vector3 = math.unitVectorFromOctahedral(o_xy);
+    return sample_direction;
+}
+
+fn getOctahedralOffset(direction: Vector3) Vector2u {
+    var uv: Vector2 = math.octahedralFromUnitVector(direction);
+    uv = uv.plus(.new(1, 1)).scaledTo(0.5);
+
+    const dimension: f32 = @floatFromInt(LIGHT_COLOR_LOOKUP_SQUARE_DIM - 3);
+
+    const i: Vector2 = uv.scaledTo(dimension).plus(.new(1.5, 1.5));
+    const result: Vector2u = .new(
+        intrinsics.floorReal32ToUInt32(i.x()),
+        intrinsics.floorReal32ToUInt32(i.y()),
+    );
+
+    return result;
+}
+
+fn testCast(
+    solution: *LightingSolution,
+    cell: *LightVoxelCell,
+    cast_position: Vector3,
+) void {
+    var work: LightingWork = .{
+        .solution = solution,
+        .commands = undefined,
+        .voxel_x = 0,
+        .sample_point_entropy = 0,
+        .light_point_entropy = 0,
+    };
+
+    const light_box: *LightingBox = getLightLeafForPosition(solution, solution.debug_light_position, false);
+
+    // const light_box: *LightingBox = getLightLeafForPosition(solution, cast_position, false);
+    const light_position: Vector3 = light_box.position;
+    var light_color: Color3 = Color3.new(1, 1, 1).scaledTo(MAX_LIGHT_INTENSITY);
+
+    var cast_direction: Vector3 = light_position.minus(cast_position);
+    const t_max: f32 = cast_direction.length();
+    cast_direction = cast_direction.normalizeOrZero();
+
+    const probe_position4x: V3_4x = .fromVector3(cast_position);
+    const cast_direction4x: V3_4x = .fromVector3(cast_direction);
+
+    const is_test_cast: bool = false; //t_max < 3;
+
+    const cast: RaycastResult = raycast(&work, probe_position4x, cast_direction4x, false);
+    const hit_light: bool = cast.emission[0] > 0;
+    var line_color: Color = if (hit_light) .new(1, 1, 0, 1) else .new(0, 0, 0, 1);
+    const hit_position: Vector3 = cast.position.getComponent(0);
+    const hit_depth: f32 = cast.t_ray[0];
+
+    if (hit_depth == std.math.floatMax(f32)) {
+        line_color = .new(1, 0, 0, 1);
+    }
+
+    if (is_test_cast) {
+        pushDebugLine(
+            solution,
+            cast_position,
+            hit_position,
+            line_color,
+        );
+        pushDebugLine(
+            solution,
+            cast_position,
+            cast_position.plus(.new(0, 0, 0.025)),
+            .new(0, 1, 1, 1),
+        );
+        pushDebugLine(
+            solution,
+            cast_position,
+            cast_position.plus(cast_direction.scaledTo(0.1)),
+            .new(1, 0, 1, 1),
+        );
+    }
+
+    var oct_offset = getOctahedralOffset(cast_direction);
+    oct_offset = getOctahedralOffset(.new(0, 0, 1));
+    if (hit_light) {
+        light_color = light_color.scaledTo(1 - math.clampf01(0.1 * t_max));
+    } else {
+        light_color = .new(0, 0, 0);
+    }
+
+    updateVoxel(cell, oct_offset, solution.t_update_blend, light_color, hit_depth);
+}
+
+fn testSphere(solution: *LightingSolution, cell: *LightVoxelCell, box_center_position: Vector3) void {
+    const light_position: Vector3 = solution.debug_light_position;
+    const light_falloff_rate: f32 = 0.1;
+    const light_intensity: f32 = 0.1 * MAX_LIGHT_INTENSITY;
+    const light_color: Color3 = .new(1, 1, 1);
+
+    var ty: u32 = 1;
+    while (ty < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1)) : (ty += 1) {
+        var tx: u32 = 1;
+        while (tx < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1)) : (tx += 1) {
+            var light_c: Color3 = .zero();
+            var light_d: f32 = 0;
+            const sample_direction: Vector3 = directionFromTxTy(tx, ty);
+
+            if (true) {
+                var light_normal: Vector3 = light_position.minus(box_center_position);
+                const light_distance: f32 = light_normal.length();
+                light_normal = light_normal.normalizeOrZero();
+
+                var light_alpha: f32 = light_intensity - light_falloff_rate * light_distance;
+                light_alpha = math.clampf01(light_alpha);
+
+                light_c = light_color.scaledTo(
+                    light_alpha * math.clampf01(light_normal.dotProduct(sample_direction)),
+                );
+                light_d = MAX_LIGHT_DEPTH;
+            } else {
+                light_c = .new(
+                    if (sample_direction.x() > 0) 0.1 else 0.01,
+                    if (sample_direction.y() > 0) 0.1 else 0.01,
+                    if (sample_direction.z() > 0) 0.1 else 0.01,
+                );
+            }
+
+            cell.light_color[ty][tx] = light_c;
+            cell.light_depth[ty][tx] = light_d;
+        }
+    }
+}
+
+fn hasLight(cell: *LightVoxelCell) bool {
+    return cell.light_color[0].r() != 0 or
+        cell.light_color[0].g() != 0 or
+        cell.light_color[0].b() != 0;
+}
+
+fn voxelOffset(x: u32, y: u32, z: u32, tx: u32, ty: u32, hot_dimension: u32, oct_dimension: u32) u32 {
+    const result =
+        (z * hot_dimension * hot_dimension * oct_dimension * oct_dimension) +
+        (y * hot_dimension * oct_dimension) +
+        (ty * hot_dimension * hot_dimension * oct_dimension) +
+        (x * oct_dimension) + tx;
+    return result;
+}
+
+fn isInDebugVoxDim(v: u32, hot_dimension: u32) bool {
+    return v >= (hot_dimension / 2 - hot_dimension / 6) and v <= ((hot_dimension / 2) + hot_dimension / 6);
+}
+
+pub fn initLighting(solution: *LightingSolution, arena: *MemoryArena, fundamental_unit: f32) void {
+    solution.series = .seed(1234, null, null, null);
+    solution.sampling_spheres = &sampling_spheres.light_sampling_sphere_table;
+    solution.works = arena.pushArray(LIGHT_LOOKUP_VOXEL_DIM, LightingWork, .aligned(64, false), @src());
+    solution.voxel_cell_dimension = .splat(fundamental_unit);
+    solution.inverse_voxel_cell_dimension = solution.voxel_cell_dimension.divideFByMe(1);
+
+    solution.update_debug_lines = true;
+
+    buildDiffuseLightMaps(solution);
+}
+
 pub fn beginLightingComputation(
     solution: *LightingSolution,
     group: *RenderGroup,
@@ -1169,18 +1375,7 @@ pub fn beginLightingComputation(
 
         const inverse_hot_dimension: Vector3 = hot_dimension.divideFByMe(1);
 
-        // _ = origin_position;
         _ = camera_offset_from_origin;
-        // TODO: Should we just divid chunk_dumension_in_meters by some constant here, so that we know that the origin
-        // is always aligned?
-        // const x_displacement: f32 = @mod((origin_position.chunk_x & 1) * @mod(chunk_dimension_in_meters, 2), 2);
-
-        // solution.voxel_min_corner_hot = .new(-x_displacement, 0, 0);
-        // solution.voxel_min_corner_large = solution.voxel_min_corner_hot.minus(
-        //     solution.voxel_cell_dimension.hadamardProduct(solution.hot_corner_i.fromV3u()),
-        // );
-
-        // TODO: Copy contents of the old voxel to the correct location in the new voxel.
 
         solution.voxel_min_corner_hot = origin_position.offset.negated().minus(hot_dimension.scaledTo(0.5));
         solution.voxel_min_corner_large = solution.voxel_min_corner_hot.minus(
@@ -1198,258 +1393,6 @@ pub fn beginLightingComputation(
     }
 }
 
-fn inLargeVoxel(solution: *LightingSolution, voxel_index: Vector3i) bool {
-    _ = solution;
-
-    const result: bool =
-        voxel_index.x() >= 0 and voxel_index.x() < LIGHT_LARGE_VOXEL_DIM and
-        voxel_index.y() >= 0 and voxel_index.y() < LIGHT_LARGE_VOXEL_DIM and
-        voxel_index.z() >= 0 and voxel_index.z() < LIGHT_LARGE_VOXEL_DIM;
-    return result;
-}
-
-fn spamVoxel(
-    solution: *LightingSolution,
-    spam_position: Vector3,
-    light_color: Color3,
-    light_depth: f32,
-    t_offset: Vector2u,
-    is_test_cast: bool,
-) void {
-    _ = is_test_cast;
-    const voxel_index: Vector3i = getVoxelIndex(solution, spam_position);
-    if (inLargeVoxel(solution, voxel_index)) {
-        // TODO: For some reason, we are getting a bug here where the attack speed is visibly much faster than the
-        // decay speed but it is not clear why.
-        const i: Vector3u = .new(@intCast(voxel_index.x()), @intCast(voxel_index.y()), @intCast(voxel_index.z()));
-        const cell: *LightVoxelCell = &solution.cells[i.z()][i.y()][i.x()];
-        cell.light_color[t_offset.y()][t_offset.x()] =
-            cell.light_color[t_offset.y()][t_offset.x()].lerp(light_color, solution.t_update_blend);
-        cell.light_depth[t_offset.y()][t_offset.x()] =
-            math.lerpf(cell.light_depth[t_offset.y()][t_offset.x()], light_depth, solution.t_update_blend);
-    }
-}
-
-fn directionFromTxTy(tx: u32, ty: u32) Vector3 {
-    var o_xy: Vector2 = .new(
-        @as(f32, @floatFromInt(tx - 1)) / @as(f32, @floatFromInt(LIGHT_COLOR_LOOKUP_SQUARE_DIM - 3)),
-        @as(f32, @floatFromInt(ty - 1)) / @as(f32, @floatFromInt(LIGHT_COLOR_LOOKUP_SQUARE_DIM - 3)),
-    );
-    o_xy = o_xy.scaledTo(2).minus(.new(1, 1));
-
-    const sample_direction: Vector3 = math.unitVectorFromOctahedral(o_xy);
-    return sample_direction;
-}
-
-fn getOctahedralOffset(direction: Vector3) Vector2u {
-    var uv: Vector2 = math.octahedralFromUnitVector(direction);
-    uv = uv.plus(.new(1, 1)).scaledTo(0.5);
-
-    const dimension: f32 = @floatFromInt(LIGHT_COLOR_LOOKUP_SQUARE_DIM - 3);
-
-    const i: Vector2 = uv.scaledTo(dimension).plus(.new(1.5, 1.5));
-    const result: Vector2u = .new(
-        intrinsics.floorReal32ToUInt32(i.x()),
-        intrinsics.floorReal32ToUInt32(i.y()),
-    );
-
-    return result;
-}
-
-fn testCastFromProbes(
-    solution: *LightingSolution,
-) void {
-    var work: LightingWork = .{
-        .solution = solution,
-        .first_light_probe_index = 0,
-        .one_past_last_light_probe_index = 0,
-    };
-
-    const light_box: *LightingBox = getLightLeafForPosition(solution, solution.debug_light_position, true);
-
-    var light_probe_index: u32 = 0;
-    while (light_probe_index < solution.light_probe_count) : (light_probe_index += 1) {
-        const cast_position: Vector3 = solution.light_probe_position[light_probe_index];
-
-        // const light_box: *LightingBox = getLightLeafForPosition(solution, cast_position, false);
-        const light_position: Vector3 = light_box.position;
-        var light_color: Color3 = Color3.new(1, 1, 1);
-
-        var cast_direction: Vector3 = light_position.minus(cast_position);
-        const t_max: f32 = cast_direction.length();
-        cast_direction = cast_direction.normalizeOrZero();
-
-        const probe_position4x: V3_4x = .fromVector3(cast_position);
-        const cast_direction4x: V3_4x = .fromVector3(cast_direction);
-
-        const is_test_cast: bool = false; //t_max < 3;
-
-        const cast: RaycastResult = raycast(&work, probe_position4x, cast_direction4x, false);
-        const hit_light: bool = cast.emission[0] > 0;
-        var line_color: Color = if (hit_light) .new(1, 1, 0, 1) else .new(0, 0, 0, 1);
-        const hit_position: Vector3 = cast.position.getComponent(0);
-        const hit_depth: f32 = cast.t_ray[0];
-
-        if (hit_depth == std.math.floatMax(f32)) {
-            line_color = .new(1, 0, 0, 1);
-        }
-
-        if (is_test_cast) {
-            pushDebugLine(
-                solution,
-                cast_position,
-                hit_position,
-                line_color,
-            );
-            pushDebugLine(
-                solution,
-                cast_position,
-                cast_position.plus(.new(0, 0, 0.025)),
-                .new(0, 1, 1, 1),
-            );
-            pushDebugLine(
-                solution,
-                cast_position,
-                cast_position.plus(cast_direction.scaledTo(0.1)),
-                .new(1, 0, 1, 1),
-            );
-        }
-
-        var oct_offset = getOctahedralOffset(cast_direction);
-        oct_offset = getOctahedralOffset(.new(0, 0, 1));
-        if (hit_light) {
-            light_color = light_color.scaledTo(1 - math.clampf01(0.1 * t_max));
-        } else {
-            light_color = .new(0, 0, 0);
-        }
-
-        spamVoxel(
-            solution,
-            cast_position,
-            light_color,
-            hit_depth,
-            oct_offset,
-            is_test_cast,
-        );
-    }
-}
-
-fn testLightSphere(solution: *LightingSolution, group: *RenderGroup) void {
-    const setup: *RenderSetup = &group.last_setup;
-    const commands: *RenderCommands = group.commands;
-    const hot_dimension: u32 = commands.light_voxel_dimension;
-    const inverse_hot_dimension: Vector3 = Vector3.fromV3u(.splat(hot_dimension)).divideFByMe(1);
-
-    const light_position: Vector3 = solution.debug_light_position;
-    const light_intensity: f32 = 0.1 * MAX_LIGHT_INTENSITY;
-    const light_color: Color3 = .new(1, 1, 1);
-
-    const voxel_inverse_total_dimension: Vector3 = setup.voxel_inverse_total_dimension;
-    const light_uvw: Vector3 =
-        voxel_inverse_total_dimension.hadamardProduct(light_position.minus(setup.voxel_min_corner));
-
-    var z: u32 = 0;
-    while (z < hot_dimension) : (z += 1) {
-        var y: u32 = 0;
-        while (y < hot_dimension) : (y += 1) {
-            var x: u32 = 0;
-            while (x < hot_dimension) : (x += 1) {
-                const voxel_center_position: Vector3 = Vector3.newU(x, y, z).plus(.splat(0.5));
-
-                if (false) {
-                    if (isInDebugVoxDim(x, hot_dimension) and
-                        isInDebugVoxDim(y, hot_dimension) and
-                        isInDebugVoxDim(z, hot_dimension))
-                    {
-                        const box_radius: Vector3 = Vector3.new(1, 1, 1).scaledTo(0.1);
-                        const box_center_position: Vector3 = solution.voxel_min_corner_hot.plus(
-                            voxel_center_position.hadamardProduct(solution.voxel_cell_dimension),
-                        );
-                        pushDebugBox(
-                            solution,
-                            box_center_position.minus(box_radius),
-                            box_center_position.plus(box_radius),
-                            .new(1, 1, 1, 1),
-                        );
-                    }
-                }
-
-                var ty: u32 = 1;
-                while (ty < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1)) : (ty += 1) {
-                    var tx: u32 = 1;
-                    while (tx < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1)) : (tx += 1) {
-                        var light_c: Color3 = .zero();
-                        var light_d: f32 = 0;
-                        const sample_direction: Vector3 = directionFromTxTy(tx, ty);
-
-                        if (true) {
-                            const voxel_uvw: Vector3 = inverse_hot_dimension.hadamardProduct(voxel_center_position);
-
-                            {
-                                var light_normal: Vector3 = light_uvw.minus(voxel_uvw);
-                                const light_distance: f32 = light_normal.length();
-                                light_normal = light_normal.normalizeOrZero();
-
-                                var light_alpha: f32 = 1.0 - 3.0 * light_distance;
-                                light_alpha *= 6 * light_intensity / MAX_LIGHT_INTENSITY;
-                                light_alpha = math.clampf01(light_alpha);
-
-                                light_c = light_color.scaledTo(
-                                    light_alpha * math.clampf01(light_normal.dotProduct(sample_direction)),
-                                );
-                                light_d = MAX_LIGHT_DEPTH;
-                            }
-                        } else {
-                            light_c = .new(
-                                if (sample_direction.x() > 0) 1 else 0.1,
-                                if (sample_direction.y() > 0) 1 else 0.1,
-                                if (sample_direction.z() > 0) 1 else 0.1,
-                            );
-                        }
-
-                        const hot_z: u32 = solution.hot_corner_i.z() + z;
-                        const hot_y: u32 = solution.hot_corner_i.y() + y;
-                        const hot_x: u32 = solution.hot_corner_i.x() + x;
-                        const cell: *LightVoxelCell = &solution.cells[hot_z][hot_y][hot_x];
-
-                        cell.light_color[ty][tx] = light_c;
-                        cell.light_depth[ty][tx] = light_d;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn hasLight(cell: *LightVoxelCell) bool {
-    return cell.light_color[0].r() != 0 or
-        cell.light_color[0].g() != 0 or
-        cell.light_color[0].b() != 0;
-}
-
-fn getLightAmount(cell: *LightVoxelCell) f32 {
-    // return @max(
-    //     cell.light_color[0].r(),
-    //     cell.light_color[0].g(),
-    //     cell.light_color[0].b(),
-    // );
-    _ = cell;
-    return 0;
-}
-
-fn voxelOffset(x: u32, y: u32, z: u32, tx: u32, ty: u32, hot_dimension: u32, oct_dimension: u32) u32 {
-    const result =
-        (z * hot_dimension * hot_dimension * oct_dimension * oct_dimension) +
-        (y * hot_dimension * oct_dimension) +
-        (ty * hot_dimension * hot_dimension * oct_dimension) +
-        (x * oct_dimension) + tx;
-    return result;
-}
-
-fn isInDebugVoxDim(v: u32, hot_dimension: u32) bool {
-    return v >= (hot_dimension / 2 - hot_dimension / 6) and v <= ((hot_dimension / 2) + hot_dimension / 6);
-}
-
 pub fn endLightingComputation(
     solution: *LightingSolution,
     group: *RenderGroup,
@@ -1457,18 +1400,6 @@ pub fn endLightingComputation(
 ) void {
     TimedBlock.beginFunction(@src(), .LightingTest);
     defer TimedBlock.endFunction(@src(), .LightingTest);
-
-    // const setup: *RenderSetup = &group.last_setup;
-    const commands: *RenderCommands = group.commands;
-    const hot_dimension: u32 = commands.light_voxel_dimension;
-    const oct_color_dimension: u32 = LIGHT_COLOR_LOOKUP_SQUARE_DIM;
-    const oct_depth_dimension: u32 = LIGHT_DEPTH_LOOKUP_SQUARE_DIM;
-    // const large_dimension: u32 = LIGHT_LARGE_VOXEL_DIM;
-    // const inverse_hot_dimension: Vector3 = Vector3.fromV3u(.splat(hot_dimension)).divideFByMe(1);
-
-    solution.light_probe_count = commands.light_probe_count;
-    solution.light_probe_position = commands.light_probe_position;
-    // solution.light_probe_irradiance = commands.light_probe_irradiance;
 
     if (solution.update_debug_lines) {
         solution.debug_line_count = 0;
@@ -1495,137 +1426,65 @@ pub fn endLightingComputation(
     }
 
     buildSpatialPartitionForLighting(solution);
-    if (false) {
-        computLightPropagation(solution, lighting_queue);
-    } else {
-        testLightSphere(solution, group);
-        // testCastFromProbes(solution);
-    }
 
-    {
-        var z: u32 = 0;
-        while (z < hot_dimension) : (z += 1) {
-            var y: u32 = 0;
-            while (y < hot_dimension) : (y += 1) {
-                var x: u32 = 0;
-                while (x < hot_dimension) : (x += 1) {
-                    const hot_z: u32 = solution.hot_corner_i.z() + z;
-                    const hot_y: u32 = solution.hot_corner_i.y() + y;
-                    const hot_x: u32 = solution.hot_corner_i.x() + x;
-                    const cell: *LightVoxelCell = &solution.cells[hot_z][hot_y][hot_x];
+    const work_count: u32 = LIGHT_LOOKUP_VOXEL_DIM;
+    var work_index: u32 = 0;
+    while (work_index < work_count) : (work_index += 1) {
+        const work = &solution.works[work_index];
+        std.debug.assert((@intFromPtr(work) & 63) == 0);
+        memory.zeroStruct(LightingWork, work);
 
-                    var ty: u32 = 1;
-                    while (ty < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1)) : (ty += 1) {
-                        const element_index_color: u32 =
-                            voxelOffset(x, y, z, 1, ty, hot_dimension, oct_color_dimension);
-                        const element_index_depth: u32 =
-                            voxelOffset(x, y, z, 1, ty, hot_dimension, oct_depth_dimension);
+        work.solution = solution;
+        work.commands = group.commands;
+        work.voxel_x = work_index;
+        work.sample_point_entropy = solution.series.randomInt();
+        work.light_point_entropy = solution.series.randomInt();
 
-                        const dest_color: [*]align(1) V3_4x = @ptrCast(&commands.light_voxel_color[element_index_color]);
-                        const dest_depth: [*]align(1) F32_4x = @ptrCast(&commands.light_voxel_depth[element_index_depth]);
-
-                        var tx4: u32 = 0;
-                        while (tx4 < ((LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2) / 4)) : (tx4 += 1) {
-                            var light_color: V3_4x = .splat(@splat(0));
-                            var light_depth: F32_4x = @splat(0);
-                            const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty][tx4];
-
-                            var sy: u32 = 0;
-                            while (sy < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2)) : (sy += 1) {
-                                var sx: u32 = 0;
-                                while (sx < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2)) : (sx += 1) {
-                                    const weight: F32_4x = weights.weights[sy][sx];
-                                    light_color =
-                                        light_color.plus(
-                                            V3_4x.fromColor3(cell.light_color[sy + 1][sx + 1]).scaledToV(weight),
-                                        );
-                                    light_depth += weight * @as(F32_4x, @splat(cell.light_depth[sy + 1][sx + 1]));
-                                }
-                            }
-
-                            light_color = light_color.transpose();
-
-                            dest_color[tx4] = light_color;
-                            dest_depth[tx4] = light_depth;
-                        }
-                    }
-                }
-            }
+        if (true) {
+            shared.platform.addQueueEntry(lighting_queue, &computeLightPropagationWork, work);
+        } else {
+            computeLightPropagationWork(lighting_queue, work);
         }
     }
+    shared.platform.completeAllQueuedWork(lighting_queue);
 
-    {
-        var z: u32 = 0;
-        while (z < hot_dimension) : (z += 1) {
-            var y: u32 = 0;
-            while (y < hot_dimension) : (y += 1) {
-                var x: u32 = 0;
-                while (x < hot_dimension) : (x += 1) {
-                    const n: u32 = LIGHT_COLOR_LOOKUP_SQUARE_DIM - 1;
-                    const row0_start: u32 = voxelOffset(x, y, z, 0, 0, hot_dimension, oct_color_dimension);
-                    const row1_start: u32 = voxelOffset(x, y, z, 0, 1, hot_dimension, oct_color_dimension);
-                    const row_n0_start: u32 = voxelOffset(x, y, z, 0, n, hot_dimension, oct_color_dimension);
-                    const row_n1_start: u32 = voxelOffset(x, y, z, 0, n - 1, hot_dimension, oct_color_dimension);
+    var total_casts_initiated: u32 = 0;
+    var total_partitions_tested: u32 = 0;
+    var total_partition_leaves_used: u32 = 0;
+    var total_leaves_tested: u32 = 0;
 
-                    var tx: u32 = 1;
-                    while (tx < n) : (tx += 1) {
-                        var c0: Color3 = commands.light_voxel_color[row1_start + n - tx];
-                        var c1: Color3 = commands.light_voxel_color[row_n1_start + n - tx];
-
-                        if (TEST_EDGE_COLORING) {
-                            c0 = .new(1, 0, 0);
-                            c1 = .new(0, 1, 0);
-                        }
-
-                        commands.light_voxel_color[row0_start + tx] = c0;
-                        commands.light_voxel_color[row_n0_start + tx] = c1;
-                    }
-
-                    var ty: u32 = 1;
-                    while (ty < n) : (ty += 1) {
-                        const col0_start: u32 = voxelOffset(x, y, z, 0, ty, hot_dimension, oct_color_dimension);
-                        const col1_start: u32 = voxelOffset(x, y, z, 1, n - ty, hot_dimension, oct_color_dimension);
-                        const col_n0_start: u32 = voxelOffset(x, y, z, n, ty, hot_dimension, oct_color_dimension);
-                        const col_n1_start: u32 = voxelOffset(x, y, z, n - 1, n - ty, hot_dimension, oct_color_dimension);
-                        var c0: Color3 = commands.light_voxel_color[col1_start];
-                        var c1: Color3 = commands.light_voxel_color[col_n1_start];
-
-                        if (TEST_EDGE_COLORING) {
-                            c0 = .new(1, 1, 0);
-                            c1 = .new(0, 1, 1);
-                        }
-
-                        commands.light_voxel_color[col0_start] = c0;
-                        commands.light_voxel_color[col_n0_start] = c1;
-                    }
-
-                    commands.light_voxel_color[voxelOffset(x, y, z, 0, 0, hot_dimension, oct_color_dimension)] =
-                        commands.light_voxel_color[voxelOffset(x, y, z, n - 1, n - 1, hot_dimension, oct_color_dimension)];
-
-                    commands.light_voxel_color[voxelOffset(x, y, z, n, 0, hot_dimension, oct_color_dimension)] =
-                        commands.light_voxel_color[voxelOffset(x, y, z, 1, n - 1, hot_dimension, oct_color_dimension)];
-
-                    commands.light_voxel_color[voxelOffset(x, y, z, 0, n, hot_dimension, oct_color_dimension)] =
-                        commands.light_voxel_color[voxelOffset(x, y, z, n - 1, 1, hot_dimension, oct_color_dimension)];
-
-                    commands.light_voxel_color[voxelOffset(x, y, z, n, n, hot_dimension, oct_color_dimension)] =
-                        commands.light_voxel_color[voxelOffset(x, y, z, 1, 1, hot_dimension, oct_color_dimension)];
-
-                    if (false) {
-                        commands.light_voxel_color[voxelOffset(x, y, z, 3, 3, hot_dimension, oct_color_dimension)] = .new(1, 0, 0);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 4, 3, hot_dimension, oct_color_dimension)] = .new(0, 1, 0);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 5, 3, hot_dimension, oct_color_dimension)] = .new(0, 0, 1);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 3, 4, hot_dimension, oct_color_dimension)] = .new(1, 1, 0);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 4, 4, hot_dimension, oct_color_dimension)] = .new(0, 0, 0);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 5, 4, hot_dimension, oct_color_dimension)] = .new(1, 0, 1);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 3, 5, hot_dimension, oct_color_dimension)] = .new(0.5, 1, 0);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 4, 5, hot_dimension, oct_color_dimension)] = .new(1, 0.5, 1);
-                        commands.light_voxel_color[voxelOffset(x, y, z, 5, 5, hot_dimension, oct_color_dimension)] = .new(0, 0.5, 1);
-                    }
-                }
-            }
-        }
+    work_index = 0;
+    while (work_index < work_count) : (work_index += 1) {
+        const work = &solution.works[work_index];
+        total_casts_initiated += work.total_casts_initiated;
+        total_partitions_tested += work.total_partitions_tested;
+        total_partition_leaves_used += work.total_partition_leaves_used;
+        total_leaves_tested += work.total_leaves_tested;
     }
+
+    var partitions_per_cast: f32 =
+        @floatCast(@as(f64, @floatFromInt(total_partitions_tested)) / @as(f64, @floatFromInt(total_casts_initiated)));
+    var leaves_per_cast: f32 =
+        @floatCast(@as(f64, @floatFromInt(total_leaves_tested)) / @as(f64, @floatFromInt(total_casts_initiated)));
+    var partitions_per_leaf: f32 =
+        @floatCast(@as(f64, @floatFromInt(total_partitions_tested)) / @as(f64, @floatFromInt(total_leaves_tested)));
+
+    DebugInterface.debugBeginDataBlock(@src(), "Lighting");
+    {
+        DebugInterface.debugUIHUD(@src(), .Lighting);
+        DebugInterface.debugValue(@src(), &global_config.Lighting_ShowProbes, "Lighting_ShowProbes");
+
+        DebugInterface.debugValue(@src(), &solution.box_count, "BoxCount");
+
+        DebugInterface.debugValue(@src(), &total_casts_initiated, "TotalCastsInitiated");
+        DebugInterface.debugValue(@src(), &total_partitions_tested, "TotalPartitionsTested");
+        DebugInterface.debugValue(@src(), &total_partition_leaves_used, "TotalPartitionLeavesUsed");
+        DebugInterface.debugValue(@src(), &total_leaves_tested, "TotalLeavesTested");
+        DebugInterface.debugValue(@src(), &partitions_per_cast, "PartitionsPerCast");
+        DebugInterface.debugValue(@src(), &leaves_per_cast, "LeavesPerCast");
+        DebugInterface.debugValue(@src(), &partitions_per_leaf, "PartitionsPerLeaf");
+    }
+    DebugInterface.debugEndDataBlock(@src());
 
     std.debug.assert(solution.hot_corner_i.x() >= 2);
     std.debug.assert(solution.hot_corner_i.y() >= 2);

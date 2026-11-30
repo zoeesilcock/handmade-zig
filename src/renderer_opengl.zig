@@ -1088,6 +1088,8 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\  vec4 S1 = mix(S10, S11, VoxelRelative.y);
         \\
         \\  vec4 S = mix(S0, S1, VoxelRelative.x);
+        \\  S -= vec4(0.2, 0.2, 0.2, 0);
+        \\  S = clamp(S, 0.0, 1.0);
         \\
         \\  vec3 Result = S.rgb;
         \\

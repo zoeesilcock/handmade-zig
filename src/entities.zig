@@ -776,6 +776,7 @@ pub fn updateAndRenderEntities(
                         }
                     }
 
+                    // TODO: We can probably remove light probes entirely now!
                     if (entity.light_probe_index != 0) {
                         std.debug.assert(sim.isLightProbe(entity));
 
