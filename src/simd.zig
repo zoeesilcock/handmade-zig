@@ -266,7 +266,20 @@ pub const V3_4x = struct {
     }
 
     pub fn approxNormalizeOrZero(self: V3_4x) V3_4x {
-        var result: V3_4x = self;
+        var result: V3_4x = .fromVector3(.zero());
+
+        const length_squared: F32_4x = self.lengthSquared();
+        const normalized: V3_4x = self.scaledToV(approxInvSquareRoot(length_squared));
+        const limit: F32_4x = @splat(0.0001);
+        const mask: Bool_4x = (length_squared > (limit * limit));
+
+        result = result.select(mask, normalized);
+
+        return result;
+    }
+
+    pub fn approxNormalizeOrUp(self: V3_4x) V3_4x {
+        var result: V3_4x = .fromVector3(.new(0, 0, 1));
 
         const length_squared: F32_4x = self.lengthSquared();
         const normalized: V3_4x = self.scaledToV(approxInvSquareRoot(length_squared));

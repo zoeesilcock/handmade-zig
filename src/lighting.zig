@@ -70,7 +70,7 @@ pub const MAX_LIGHT_OCCLUDER_COUNT = 2 * 8192;
 pub const MAX_LIGHT_INTENSITY: f32 = 10.0;
 
 const TEST_EDGE_COLORING = false;
-const TEST_CAST = true;
+const TEST_CAST = false;
 const TEST_SPHERE = false;
 
 const SLOW = shared.SLOW;
@@ -329,8 +329,8 @@ fn raycast(
     const unscaled_direction: V3_4x = hit_position.minus(hit_box_center);
     const scaled_direction: V3_4x = hit_box_inv_radius.hadamardProduct(unscaled_direction);
 
-    const x_mask: Bool_4x = (scaled_direction.x < scaled_direction.y) & (scaled_direction.x < scaled_direction.z);
-    const y_mask: Bool_4x = (scaled_direction.y < scaled_direction.x) & (scaled_direction.y < scaled_direction.z);
+    const x_mask: Bool_4x = (scaled_direction.x <= scaled_direction.y) & (scaled_direction.x <= scaled_direction.z);
+    const y_mask: Bool_4x = (scaled_direction.y < scaled_direction.x) & (scaled_direction.y <= scaled_direction.z);
     const z_mask: Bool_4x = (scaled_direction.z < scaled_direction.x) & (scaled_direction.z < scaled_direction.y);
 
     const one_bits: U32_4x = @splat(0x3F800000);
@@ -525,14 +525,17 @@ fn computeVoxelIrradianceAt(
     solution: *LightingSolution,
     sample_position: Vector3,
     sample_normal: Vector3,
-    incidence: Vector3,
+    outgoing: Vector3,
 ) Color3 {
+    _ = outgoing;
+
     // TODO: Eventually this should probably be done wide.
     var f_coord: Vector3 = solution.inverse_voxel_cell_dimension.hadamardProduct(
         sample_position.minus(solution.voxel_min_corner_large),
     ).minus(.new(0.5, 0.5, 0.5));
     const voxel_index: Vector3i = f_coord.f32ToI32();
-    const uvw: Vector3 = f_coord.minus(solution.voxel_cell_dimension.hadamardProduct(.fromV3i(voxel_index)));
+    const b_coord: Vector3 = .fromV3i(voxel_index);
+    const uvw: Vector3 = f_coord.minus(b_coord);
 
     const cells: [2][2][2]*LightVoxelCell = .{
         .{
@@ -557,8 +560,8 @@ fn computeVoxelIrradianceAt(
         },
     };
 
-    const direction: Vector3 =
-        incidence.minus(sample_normal.scaledTo(incidence.dotProduct(sample_normal) * 2)).normalizeOrZero();
+    const direction: Vector3 = sample_normal;
+    // incidence.minus(sample_normal.scaledTo(incidence.dotProduct(sample_normal) * 2)).normalizeOrZero();
     const t: Vector2u = getOctahedralOffset(direction);
     const tx = t.x();
     const ty = t.y();
@@ -598,12 +601,15 @@ fn fullCast(
     voxel_center_position: Vector3,
     entropy_index: u32,
 ) void {
+    TimedBlock.beginFunction(@src(), .FullCast);
+    defer TimedBlock.endFunction(@src(), .FullCast);
+
     const solution: *LightingSolution = work.solution;
     // const commands: *RenderCommands = work.commands;
 
     // TOOD: Make this procedural in some way, since we don't want to add moonlight in areas that aren't outside.
-    const moon_color: Color3 = Color3.new(0.1, 0.8, 1.0).scaledTo(3);
-    const moon_position: Vector3 = .new(0, 0, 1000);
+    const moon_color: Color3 = Color3.new(0.1, 0.8, 1.0).scaledTo(0.1);
+    const moon_direction: Vector3 = Vector3.new(0.25, -0.25, 1).normalizeOrZero();
 
     // TODO: We should probably ask for places other than the pure center of the voxel.
     const light_probe_position: Vector3 = voxel_center_position;
@@ -627,15 +633,16 @@ fn fullCast(
     // const n_closest_lights: [8]*LightingBox = undefined;
     //findClosestLights(&n_closest_lights);
     // const bias_towards_light: *LightingBox = n_closest_lights[light_probe_index + work.light_point_entropy & 7];
-    const bias_towards_light: *LightingBox = getLightLeafForPosition(solution, light_probe_position, false);
+    // const bias_towards_light: *LightingBox = getLightLeafForPosition(solution, light_probe_position, false);
 
     // TODO: Actually pick four random points on the light volume.
-    const point_on_light: V3_4x = .fromVector3(bias_towards_light.position);
-    var ray_direction: V3_4x = point_on_light.minus(ray_origin).approxNormalizeOrZero();
+    // const point_on_light: V3_4x = .fromVector3(bias_towards_light.position);
+    // var ray_direction: V3_4x = point_on_light.minus(ray_origin).approxNormalizeOrUp();
 
     var ray_bundle_index: u32 = 0;
     // TODO: Add padding and increase by one to account for the extra slot used by the light bias.
     while (ray_bundle_index < ray_bundle_count) : (ray_bundle_index += 1) {
+        const ray_direction: V3_4x = sampling_sphere.sample_direction[ray_bundle_index];
         const ray: RaycastResult = raycast(work, ray_origin, ray_direction, false);
         const t_hit: Bool_4x = @as(F32_4x, @splat(std.math.floatMax(f32))) != ray.t_ray;
 
@@ -660,11 +667,9 @@ fn fullCast(
 
             var transfer_pps: Color3 = .zero();
             const emission_direction: Vector3 = ray_direction.getComponent(sub_ray).negated();
-            var probe_sample_position: Vector3 = moon_position;
-            var this_light_falloff: f32 = 0;
 
             if (hit) {
-                probe_sample_position = ray.position.getComponent(sub_ray);
+                const probe_sample_position: Vector3 = ray.position.getComponent(sub_ray);
                 const probe_sample_normal: Vector3 = ray.normal.getComponent(sub_ray);
                 const sample_reflection_color: Vector3 = ray.reflection_color.getComponent(sub_ray);
                 const emission: f32 = @as([4]f32, ray.emission)[sub_ray];
@@ -672,29 +677,24 @@ fn fullCast(
                 const reflection_falloff: f32 = (1.0 - emission) *
                     math.clampf01(probe_sample_normal.dotProduct(emission_direction));
 
-                const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
                 const light_sample: Color3 = computeVoxelIrradianceAt(
                     solution,
                     probe_sample_position,
                     probe_sample_normal,
-                    sample_direction,
+                    emission_direction,
                 );
                 transfer_pps = light_sample.hadamardProduct(sample_reflection_color.toColor3())
                     .scaledTo(reflection_falloff).plus(
                     sample_reflection_color.toColor3().scaledTo(emission),
                 );
-                this_light_falloff = 0.05;
             } else {
-                transfer_pps = moon_color.scaledTo(math.clampf01(emission_direction.z()));
-                this_light_falloff = 0;
+                transfer_pps = moon_color.scaledTo(math.clampf01(moon_direction.dotProduct(emission_direction.negated())));
             }
 
             const oct_offset = getOctahedralOffset(emission_direction.negated());
             const light_distance: f32 = @as([4]f32, ray.t_ray)[sub_ray];
             updateVoxel(cell, oct_offset, solution.t_update_blend, transfer_pps, light_distance);
         }
-
-        ray_direction = sampling_sphere.sample_direction[ray_bundle_index];
     }
 }
 
@@ -770,7 +770,7 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
                 while (tx4 < ((LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2) / 4)) : (tx4 += 1) {
                     var light_color: V3_4x = .splat(@splat(0));
                     var light_depth: F32_4x = @splat(0);
-                    const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty][tx4];
+                    const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty - 1][tx4];
 
                     var sy: u32 = 0;
                     while (sy < (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2)) : (sy += 1) {

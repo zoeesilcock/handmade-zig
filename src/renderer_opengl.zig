@@ -1055,11 +1055,11 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\vec3 SumLight()
         \\{
         \\  vec3 I = WorldPosition - CameraPosition;
-        \\  vec3 R = normalize(I - 2 * dot(I, WorldNormal) * WorldNormal);
+        \\  vec3 R = WorldNormal; //normalize(I - 2 * dot(I, WorldNormal) * WorldNormal);
         \\
         \\  vec3 VoxelRelativePosition = WorldPosition - VoxelMinCorner;
         \\  vec3 VoxelUVW = VoxelInverseTotalDimension * VoxelRelativePosition;
-        \\  vec3 VoxelRelative = LIGHT_LOOKUP_VOXEL_DIM * VoxelUVW;
+        \\  vec3 VoxelRelative = LIGHT_LOOKUP_VOXEL_DIM * VoxelUVW - vec3(0.5, 0.5, 0.5);
         \\  vec3 VoxelI = floor(VoxelRelative);
         \\  VoxelRelative -= VoxelI;
         \\
@@ -1089,7 +1089,7 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\
         \\  vec4 S = mix(S0, S1, VoxelRelative.x);
         \\  S -= vec4(0.2, 0.2, 0.2, 0);
-        \\  S = clamp(S, 0.0, 1.0);
+        \\  S = clamp(S, 0.0, 5.0);
         \\
         \\  vec3 Result = S.rgb;
         \\
@@ -1122,7 +1122,10 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\#if LIGHTING_DISABLED
         \\#else
         \\    vec3 L = SumLight();
-        \\    SurfaceReflection *= L;
+        \\    if (WorldPosition.z > -999)
+        \\    {
+        \\      SurfaceReflection *= L;
+        \\    }
         \\#endif
         \\
         \\    SurfaceReflection.rgb = mix(SurfaceReflection.rgb, FogColor.rgb * ModColor.a, FogAmount);
