@@ -4,6 +4,7 @@ const math = @import("math.zig");
 const types = @import("types.zig");
 const shared = @import("shared.zig");
 const renderer = @import("renderer.zig");
+const lighting = @import("lighting.zig");
 const opengl = @import("renderer_opengl.zig");
 const win32_opengl = @import("win32_opengl.zig");
 
@@ -17,9 +18,11 @@ const RendererTexture = renderer.RendererTexture;
 const RenderCommands = renderer.RenderCommands;
 const PlatformRenderer = renderer.PlatformRenderer;
 const Rectangle2i = math.Rectangle2i;
+const Vector3u = math.Vector3u;
 const Vector2u = math.Vector2u;
 
 const INTERNAL = shared.INTERNAL;
+const LIGHT_LOOKUP_VOXEL_DIM = lighting.LIGHT_LOOKUP_VOXEL_DIM;
 
 pub const WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
 pub const WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092;
@@ -292,6 +295,16 @@ pub fn initOpenGL(
     if (limits.max_special_texture_count > 0) {
         open_gl.special_texture_handles = @ptrCast(@alignCast(rendererAllocate(limits.max_special_texture_count * @sizeOf(u32))));
     }
+
+    const LIGHT_COLOR_LOOKUP_SQUARE_DIM = 8 + 2;
+    const light_atlas_voxel_dim: Vector3u = .new(LIGHT_LOOKUP_VOXEL_DIM, LIGHT_LOOKUP_VOXEL_DIM, LIGHT_LOOKUP_VOXEL_DIM);
+    const light_atlas_tile_dim: Vector2u = .new(LIGHT_COLOR_LOOKUP_SQUARE_DIM, LIGHT_COLOR_LOOKUP_SQUARE_DIM);
+
+    open_gl.diffuse_light_atlas = .new(light_atlas_voxel_dim, light_atlas_tile_dim);
+    open_gl.diffuse_light_atlas.setTexels(rendererAllocate(open_gl.diffuse_light_atlas.getAtlasSize()).?);
+
+    open_gl.specular_light_atlas = .new(light_atlas_voxel_dim, light_atlas_tile_dim);
+    open_gl.specular_light_atlas.setTexels(rendererAllocate(open_gl.specular_light_atlas.getAtlasSize()).?);
 
     var opengl_rc: ?win32.HGLRC = null;
     var is_modern_context: bool = true;

@@ -4,6 +4,7 @@ const intrinsics = @import("intrinsics.zig");
 const renderer = @import("renderer.zig");
 const wgl = @import("win32_opengl.zig");
 const lighting = @import("lighting.zig");
+const light_atlas = @import("light_atlas.zig");
 const asset = @import("asset.zig");
 const math = @import("math.zig");
 const sort = @import("sort.zig");
@@ -128,6 +129,7 @@ pub const GL_RGBA32F = 0x8814;
 pub const GL_RGB32F = 0x8815;
 pub const GL_RGBA16F = 0x881A;
 pub const GL_RGB16F = 0x881B;
+pub const GL_RGB8 = 0x8051;
 pub const GL_R8 = 0x8229;
 pub const GL_R16 = 0x822A;
 pub const GL_RG8 = 0x822B;
@@ -262,8 +264,8 @@ const ALLOW_GPU_SRGB = false;
 const DEPTH_COMPONENT_TYPE = GL_DEPTH_COMPONENT32F;
 const DEPTH_COMPONENT_BYTES_PER_SAMPLE = 4;
 const TEXTURE_ARRAY_DIM = renderer.TEXTURE_ARRAY_DIM;
-const LIGHT_DIRECTION_COUNT = lighting.LIGHT_DIRECTION_COUNT;
 
+// Types.
 const PlatformRenderer = renderer.PlatformRenderer;
 const RenderCommands = renderer.RenderCommands;
 const RenderSettings = renderer.RenderSettings;
@@ -279,8 +281,6 @@ const RenderEntryFullClear = renderer.RenderEntryFullClear;
 const LIGHT_DATA_WIDTH = lighting.LIGHT_DATA_WIDTH;
 const MAX_LIGHT_INTENSITY = lighting.MAX_LIGHT_INTENSITY;
 const LIGHT_LOOKUP_VOXEL_DIM = lighting.LIGHT_LOOKUP_VOXEL_DIM;
-const LIGHT_COLOR_LOOKUP_SQUARE_DIM = lighting.LIGHT_COLOR_LOOKUP_SQUARE_DIM;
-const LIGHT_DEPTH_LOOKUP_SQUARE_DIM = lighting.LIGHT_DEPTH_LOOKUP_SQUARE_DIM;
 const MAX_LIGHT_PROBE_COUNT = lighting.MAX_LIGHT_PROBE_COUNT;
 const MAX_LIGHT_OCCLUDER_COUNT = lighting.MAX_LIGHT_OCCLUDER_COUNT;
 const LIGHT_FLOOR_VALUE = lighting.LIGHT_FLOOR_VALUE;
@@ -463,11 +463,11 @@ pub const OpenGL = extern struct {
     light_probe_position: [MAX_LIGHT_PROBE_COUNT]Vector3 = undefined,
     light_occluders: [MAX_LIGHT_OCCLUDER_COUNT]renderer.LightingBox = undefined,
 
-    light_color_data: [math.square(usize, LIGHT_COLOR_LOOKUP_SQUARE_DIM) * math.cube(usize, LIGHT_LOOKUP_VOXEL_DIM)]Color3 = undefined,
-    light_depth_data: [math.square(usize, LIGHT_DEPTH_LOOKUP_SQUARE_DIM) * math.cube(usize, LIGHT_LOOKUP_VOXEL_DIM)]f32 = undefined,
+    diffuse_light_atlas: light_atlas.LightAtlas,
+    specular_light_atlas: light_atlas.LightAtlas,
 
-    light_color_atlas_handle: u32,
-    light_depth_atlas_handle: u32,
+    diffuse_light_atlas_handle: u32,
+    specular_light_atlas_handle: u32,
 
     render_commands: RenderCommands,
 
@@ -727,34 +727,34 @@ pub fn init(open_gl: *OpenGL, info: Info, framebuffer_supports_sRGB: bool) void 
         gl.glTexParameteri(GL_TEXTURE_2D_ARRAY, GL.GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
-    gl.glGenTextures(1, @ptrCast(&open_gl.light_color_atlas_handle));
-    gl.glGenTextures(1, @ptrCast(&open_gl.light_depth_atlas_handle));
+    gl.glGenTextures(1, @ptrCast(&open_gl.diffuse_light_atlas_handle));
+    gl.glGenTextures(1, @ptrCast(&open_gl.specular_light_atlas_handle));
     {
-        var handle: u32 = open_gl.light_color_atlas_handle;
+        var handle: u32 = open_gl.diffuse_light_atlas_handle;
         gl.glBindTexture(GL.GL_TEXTURE_2D, handle);
         gl.glTexImage2D(
             GL.GL_TEXTURE_2D,
             0,
-            GL_RGB32F,
-            LIGHT_LOOKUP_VOXEL_DIM * LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM,
-            LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM,
+            if (open_gl.diffuse_light_atlas.isFloat()) GL_RGB32F else GL_RGB8,
+            open_gl.diffuse_light_atlas.getAtlasWidth(),
+            open_gl.diffuse_light_atlas.getAtlasHeight(),
             0,
             GL.GL_RGB,
-            GL.GL_FLOAT,
+            if (open_gl.diffuse_light_atlas.isFloat()) GL.GL_FLOAT else GL.GL_UNSIGNED_BYTE,
             null,
         );
 
-        handle = open_gl.light_depth_atlas_handle;
+        handle = open_gl.specular_light_atlas_handle;
         gl.glBindTexture(GL.GL_TEXTURE_2D, handle);
         gl.glTexImage2D(
             GL.GL_TEXTURE_2D,
             0,
-            GL_R32F,
-            LIGHT_LOOKUP_VOXEL_DIM * LIGHT_LOOKUP_VOXEL_DIM * LIGHT_DEPTH_LOOKUP_SQUARE_DIM,
-            LIGHT_LOOKUP_VOXEL_DIM * LIGHT_DEPTH_LOOKUP_SQUARE_DIM,
+            if (open_gl.specular_light_atlas.isFloat()) GL_RGB32F else GL_RGB8,
+            open_gl.specular_light_atlas.getAtlasWidth(),
+            open_gl.specular_light_atlas.getAtlasHeight(),
             0,
-            GL.GL_RED,
-            GL.GL_FLOAT,
+            GL.GL_RGB,
+            if (open_gl.specular_light_atlas.isFloat()) GL.GL_FLOAT else GL.GL_UNSIGNED_BYTE,
             null,
         );
     }
@@ -816,8 +816,10 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\#define MAX_LIGHT_INTENSITY %f
         \\#define LIGHT_FLOOR_VALUE %f
         \\#define LIGHT_LOOKUP_VOXEL_DIM %u
-        \\#define LIGHT_COLOR_LOOKUP_SQUARE_DIM %u
-        \\#define LIGHT_DEPTH_LOOKUP_SQUARE_DIM %u
+        \\#define DIFFUSE_TILE_DIM_X %u
+        \\#define DIFFUSE_TILE_DIM_Y %u
+        \\#define SPECULAR_TILE_DIM_X %u
+        \\#define SPECULAR_TILE_DIM_Y %u
     ,
         .{
             @as(i32, @intCast(@intFromBool(open_gl.shader_sim_tex_read_srgb))),
@@ -827,8 +829,10 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
             MAX_LIGHT_INTENSITY,
             LIGHT_FLOOR_VALUE,
             @as(u64, @intCast(LIGHT_LOOKUP_VOXEL_DIM)),
-            @as(u64, @intCast(LIGHT_COLOR_LOOKUP_SQUARE_DIM)),
-            @as(u64, @intCast(LIGHT_DEPTH_LOOKUP_SQUARE_DIM)),
+            @as(u64, @intCast(open_gl.diffuse_light_atlas.tile_dimension.x())),
+            @as(u64, @intCast(open_gl.diffuse_light_atlas.tile_dimension.y())),
+            @as(u64, @intCast(open_gl.specular_light_atlas.tile_dimension.x())),
+            @as(u64, @intCast(open_gl.specular_light_atlas.tile_dimension.y())),
         },
     );
     const vertex_code =
@@ -995,12 +999,12 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\  vec2 OctExteriorUVDim = vec2(
         \\    1.0 / Square(LIGHT_LOOKUP_VOXEL_DIM),
         \\    1.0 / LIGHT_LOOKUP_VOXEL_DIM);
-        \\  vec2 OctMapInteriorUVDimC = vec2(
-        \\    (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2.0) / (Square(LIGHT_LOOKUP_VOXEL_DIM) * LIGHT_COLOR_LOOKUP_SQUARE_DIM),
-        \\    (LIGHT_COLOR_LOOKUP_SQUARE_DIM - 2.0) / (LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM));
-        \\  vec2 OctMapInteriorUVDimD = vec2(
-        \\    (LIGHT_DEPTH_LOOKUP_SQUARE_DIM - 2.0) / (Square(LIGHT_LOOKUP_VOXEL_DIM) * LIGHT_DEPTH_LOOKUP_SQUARE_DIM),
-        \\    (LIGHT_DEPTH_LOOKUP_SQUARE_DIM - 2.0) / (LIGHT_LOOKUP_VOXEL_DIM * LIGHT_DEPTH_LOOKUP_SQUARE_DIM));
+        \\  vec2 OctMapInteriorUVDimDiffuse = vec2(
+        \\    (DIFFUSE_TILE_DIM_X - 2.0) / (Square(LIGHT_LOOKUP_VOXEL_DIM) * DIFFUSE_TILE_DIM_X),
+        \\    (DIFFUSE_TILE_DIM_Y - 2.0) / (LIGHT_LOOKUP_VOXEL_DIM * DIFFUSE_TILE_DIM_Y));
+        \\  vec2 OctMapInteriorUVDimSpecular = vec2(
+        \\    (SPECULAR_TILE_DIM_X - 2.0) / (Square(LIGHT_LOOKUP_VOXEL_DIM) * SPECULAR_TILE_DIM_X),
+        \\    (SPECULAR_TILE_DIM_Y - 2.0) / (LIGHT_LOOKUP_VOXEL_DIM * SPECULAR_TILE_DIM_Y));
         \\
         \\  vec3 I = (VoxelI + dVoxelI);
         \\  vec2 OctMapCenterUV = vec2(
@@ -1008,13 +1012,13 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\    I.z * OctExteriorUVDim.y);
         \\  OctMapCenterUV += 0.5 * OctExteriorUVDim;
         \\
-        \\  vec2 SampleCUV = OctMapCenterUV + 0.5 * OctMapInteriorUVDimC * Oct;
-        \\  vec2 SampleDUV = OctMapCenterUV + 0.5 * OctMapInteriorUVDimD * Oct;
+        \\  vec2 SampleDiffuseUV = OctMapCenterUV + 0.5 * OctMapInteriorUVDimDiffuse * Oct;
+        \\  vec2 SampleSpecularUV = OctMapCenterUV + 0.5 * OctMapInteriorUVDimSpecular * Oct;
         \\
         \\  vec4 Result;
         \\
         \\#if 1
-        \\  vec2 T = SampleCUV * vec2(textureSize(LightColorSampler, 0)) - vec2(0.5, 0.5);
+        \\  vec2 T = SampleDiffuseUV * vec2(textureSize(LightColorSampler, 0)) - vec2(0.5, 0.5);
         \\  ivec2 Ti = ivec2(floor(T));
         \\
         \\  float u = T.x - float(Ti.x);
@@ -1045,9 +1049,9 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\
         \\  Result.xyz = c00 * T00 + c01 * T01 + c10 * T10 + c11 * T11;
         \\#else
-        \\  Result.xyz = texture(LightColorSampler, SampleCUV).rgb;
+        \\  Result.xyz = texture(LightColorSampler, SampleDiffuseUV).rgb;
         \\#endif
-        \\  Result.a = texture(LightDepthSampler, SampleDUV).r;
+        \\  Result.a = 0;
         \\
         \\  return(Result);
         \\}
@@ -1088,7 +1092,7 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\  vec4 S1 = mix(S10, S11, VoxelRelative.y);
         \\
         \\  vec4 S = mix(S0, S1, VoxelRelative.x);
-        \\  S -= vec4(0.2, 0.2, 0.2, 0);
+        \\  S -= vec4(LIGHT_FLOOR_VALUE, LIGHT_FLOOR_VALUE, LIGHT_FLOOR_VALUE, 0);
         \\  S = clamp(S, 0.0, 5.0);
         \\
         \\  vec3 Result = S.rgb;
@@ -1863,14 +1867,14 @@ fn changeToSettings(open_gl: *OpenGL, settings: *RenderSettings) void {
     gl.glTexParameteri(GL_TEXTURE_2D_ARRAY, GL.GL_TEXTURE_MAG_FILTER, mag_filter);
 
     const light_sampling: u32 = GL.GL_LINEAR;
-    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_color_atlas_handle);
+    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.diffuse_light_atlas_handle);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, light_sampling);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, light_sampling);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     // gl.glTexParameteri(GL.GL_TEXTURE_2D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
 
-    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_depth_atlas_handle);
+    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.specular_light_atlas_handle);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, light_sampling);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, light_sampling);
     gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2082,9 +2086,8 @@ pub fn beginFrame(
     commands.light_probe_count = 0;
     commands.light_probe_position = &open_gl.light_probe_position;
 
-    commands.light_voxel_dimension = LIGHT_LOOKUP_VOXEL_DIM;
-    commands.light_voxel_color = &open_gl.light_color_data;
-    commands.light_voxel_depth = &open_gl.light_depth_data;
+    commands.diffuse_light_atlas = open_gl.diffuse_light_atlas;
+    commands.specular_light_atlas = open_gl.specular_light_atlas;
 
     commands.max_light_occluder_count = MAX_LIGHT_OCCLUDER_COUNT;
     commands.light_occluder_count = 0;
@@ -2134,30 +2137,29 @@ pub fn endFrame(open_gl: *OpenGL, commands: *RenderCommands) callconv(.c) void {
     );
 
     open_gl.optGLActiveTexture.?(GL_TEXTURE0);
-    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_color_atlas_handle);
+    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.diffuse_light_atlas_handle);
     gl.glTexSubImage2D(
         GL.GL_TEXTURE_2D,
         0,
         0,
         0,
-        LIGHT_LOOKUP_VOXEL_DIM * LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM,
-        LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM,
+        open_gl.diffuse_light_atlas.getAtlasWidth(),
+        open_gl.diffuse_light_atlas.getAtlasHeight(),
         GL.GL_RGB,
-        GL.GL_FLOAT,
-        &open_gl.light_color_data,
+        if (open_gl.diffuse_light_atlas.isFloat()) GL.GL_FLOAT else GL.GL_UNSIGNED_BYTE,
+        open_gl.diffuse_light_atlas.getTexels(),
     );
-
-    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_depth_atlas_handle);
+    gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.specular_light_atlas_handle);
     gl.glTexSubImage2D(
         GL.GL_TEXTURE_2D,
         0,
         0,
         0,
-        LIGHT_LOOKUP_VOXEL_DIM * LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM,
-        LIGHT_LOOKUP_VOXEL_DIM * LIGHT_COLOR_LOOKUP_SQUARE_DIM,
-        GL.GL_RED,
-        GL.GL_FLOAT,
-        &open_gl.light_depth_data,
+        open_gl.specular_light_atlas.getAtlasWidth(),
+        open_gl.specular_light_atlas.getAtlasHeight(),
+        GL.GL_RGB,
+        if (open_gl.specular_light_atlas.isFloat()) GL.GL_FLOAT else GL.GL_UNSIGNED_BYTE,
+        open_gl.specular_light_atlas.getTexels(),
     );
 
     gl.glBindTexture(GL.GL_TEXTURE_2D, 0);
@@ -2317,10 +2319,10 @@ pub fn endFrame(open_gl: *OpenGL, commands: *RenderCommands) callconv(.c) void {
                 }
 
                 open_gl.optGLActiveTexture.?(GL_TEXTURE2);
-                gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_color_atlas_handle);
+                gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.diffuse_light_atlas_handle);
 
                 open_gl.optGLActiveTexture.?(GL_TEXTURE3);
-                gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_depth_atlas_handle);
+                gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.specular_light_atlas_handle);
 
                 open_gl.optGLActiveTexture.?(GL_TEXTURE0);
 
@@ -2433,10 +2435,10 @@ pub fn endFrame(open_gl: *OpenGL, commands: *RenderCommands) callconv(.c) void {
     if (true) {
         open_gl.optGLBindBuffer.?(GL_ARRAY_BUFFER, open_gl.light_map_debug_buffer);
         useProgramBegin(open_gl, &open_gl.final_stretch);
-        gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_color_atlas_handle);
+        gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.diffuse_light_atlas_handle);
         open_gl.optGLDrawArrays.?(GL.GL_TRIANGLE_STRIP, 0, 4);
 
-        gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.light_depth_atlas_handle);
+        gl.glBindTexture(GL.GL_TEXTURE_2D, open_gl.specular_light_atlas_handle);
         open_gl.optGLDrawArrays.?(GL.GL_TRIANGLE_STRIP, 4, 4);
 
         useProgramEnd(open_gl, &open_gl.final_stretch);

@@ -52,7 +52,6 @@ const LightingPoint = lighting.LightingPoint;
 const EditableHitTest = in_game_editor.EditableHitTest;
 
 const DEFAULT_CAMERA_UP = world_mode.DEFAULT_CAMERA_UP;
-const LIGHT_POINTS_PER_CHUNK = renderer.LIGHT_POINTS_PER_CHUNK;
 const ENTITY_MAX_PIECE_COUNT = 4;
 const ENTITY_MAX_GROUND_COVER = 128;
 const MAX_CONTROLLER_COUNT = shared.MAX_CONTROLLER_COUNT;

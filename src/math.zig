@@ -139,6 +139,7 @@ fn Vector2Type(comptime ScalarType: type) type {
         pub const times = Shared.times;
         pub const dividedBy = Shared.dividedBy;
         pub const dividedByF = Shared.dividedByF;
+        pub const divideFByMe = Shared.divideFByMe;
         pub const scaledTo = Shared.scaledTo;
         pub const absoluteValue = Shared.absoluteValue;
         pub const clamp01 = Shared.clamp01;
@@ -803,7 +804,7 @@ fn VectorShared(comptime dimension_count: comptime_int, comptime ScalarType: typ
         }
 
         pub fn dividedByF(self: *const Self, scalar: ScalarType) Self {
-            return self.scaledTo(1 / scalar);
+            return Self{ .values = @as(VectorType, self.values) / @as(VectorType, @splat(scalar)) };
         }
 
         pub fn divideFByMe(self: Self, divisor: f32) Self {

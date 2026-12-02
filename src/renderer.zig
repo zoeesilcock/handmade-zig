@@ -8,6 +8,7 @@ const types = @import("types.zig");
 const intrinsics = @import("intrinsics.zig");
 const sort = @import("sort.zig");
 const lighting = @import("lighting.zig");
+const light_atlas = @import("light_atlas.zig");
 const config = @import("config.zig");
 const file_formats = shared.file_formats;
 const debug_interface = @import("debug_interface.zig");
@@ -46,6 +47,7 @@ const TicketMutex = types.TicketMutex;
 const HHABitmap = file_formats.HHABitmap;
 const V3_4x = simd.V3_4x;
 const ArenaPushParams = shared.ArenaPushParams;
+const LightAtlas = light_atlas.LightAtlas;
 const LIGHT_DATA_WIDTH = lighting.LIGHT_DATA_WIDTH;
 const LIGHT_LARGE_VOXEL_DIM = lighting.LIGHT_LARGE_VOXEL_DIM;
 const LIGHT_LOOKUP_VOXEL_DIM = lighting.LIGHT_LOOKUP_VOXEL_DIM;
@@ -54,9 +56,7 @@ const LIGHT_LOOKUP_Y = shared.LIGHT_LOOKUP_Y;
 const LIGHT_LOOKUP_Z = shared.LIGHT_LOOKUP_Z;
 const MAX_LIGHT_POWER = shared.MAX_LIGHT_POWER;
 const MAX_LIGHT_BOX_COUNT = lighting.MAX_LIGHT_BOX_COUNT;
-const LIGHT_DIRECTION_COUNT = lighting.LIGHT_DIRECTION_COUNT;
 
-pub const LIGHT_POINTS_PER_CHUNK = 24;
 pub const TEXTURE_ARRAY_DIM = 512.0;
 pub const SPECIAL_TEXTURE_BIT = 0x8000_0000;
 
@@ -265,9 +265,8 @@ pub const RenderCommands = extern struct {
     light_probe_count: u32,
     light_probe_position: [*]Vector3, // [max_light_probe_count]
 
-    light_voxel_dimension: u32,
-    light_voxel_color: [*]align(1) Color3,
-    light_voxel_depth: [*]align(1) f32,
+    diffuse_light_atlas: LightAtlas,
+    specular_light_atlas: LightAtlas,
 
     max_light_occluder_count: u32,
     light_occluder_count: u32,
