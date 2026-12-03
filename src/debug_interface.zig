@@ -107,7 +107,7 @@ pub const DebugType = if (INTERNAL) enum(u32) {
     ArenaBlockFree,
     ArenaBlockTruncate,
     ArenaAllocate,
-} else enum(u32) {};
+} else enum(noreturn) {};
 
 pub const DebugEvent = if (INTERNAL) extern struct {
     clock: u64 = 0,
@@ -343,9 +343,10 @@ pub const DebugEvent = if (INTERNAL) extern struct {
         _ = counter;
         _ = name;
     }
-    pub fn record(event_type: DebugType, block: [*:0]const u8) *DebugEvent {
+    pub fn record(comptime event_type: DebugType, guid: [*:0]const u8, name: [*:0]const u8) *DebugEvent {
         _ = event_type;
-        _ = block;
+        _ = guid;
+        _ = name;
         return undefined;
     }
     pub fn setValue(self: *DebugEvent, source: anytype, dest: anytype) void {
@@ -437,12 +438,9 @@ pub const TimedBlock = if (INTERNAL and SLOW) struct {
         comptime counter: @TypeOf(.EnumLiteral),
         seconds_elapsed: f32,
     ) void {
-        var event = DebugEvent.record(
-            .FrameMarker,
-            DebugEvent.debugName(source, counter, "Frame Marker"),
-            "Frame Marker",
-        );
-        event.data = .{ .f32 = seconds_elapsed };
+        _ = source;
+        _ = counter;
+        _ = seconds_elapsed;
     }
 
     pub fn beginWithCount(
