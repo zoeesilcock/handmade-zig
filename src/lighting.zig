@@ -54,8 +54,10 @@ pub const MAX_LIGHT_BOX_COUNT = 2 * 8192;
 pub const MAX_LIGHT_PROBE_COUNT = 2 * 8192;
 pub const MAX_LIGHT_OCCLUDER_COUNT = 2 * 8192;
 
-pub const LIGHT_LOOKUP_VOXEL_DIM_POW_2 = 5;
-pub const LIGHT_LOOKUP_VOXEL_DIM = (1 << LIGHT_LOOKUP_VOXEL_DIM_POW_2);
+pub const LIGHT_LOOKUP_VOXEL_DIM_X = 32;
+pub const LIGHT_LOOKUP_VOXEL_DIM_Y = 32;
+pub const LIGHT_LOOKUP_VOXEL_DIM_Z = 16;
+pub const MAX_LIGHT_LOOKUP_VOXEL_DIM = 64;
 
 pub const LIGHT_FLOOR_VALUE: f32 = 0.2;
 pub const MAX_LIGHT_INTENSITY: f32 = 10.0;
@@ -736,18 +738,19 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
     const diffuse_atlas: *LightAtlas = &commands.diffuse_light_atlas;
     const specular_atlas: *LightAtlas = &commands.specular_light_atlas;
 
-    const hot_dimension: u32 = LIGHT_LOOKUP_VOXEL_DIM;
-
     // var series: random.Series = solution.series;
-    // const sample_point_entropy: u32 = work.sample_point_entropy;
+    const sample_point_entropy: u32 = work.sample_point_entropy;
     // const light_point_entropy: u32 = work.light_point_entropy;
     // solution.series = series;
+    var entropy_index: u32 = sample_point_entropy;
 
-    const z: u32 = work.voxel_x;
-    var y: u32 = 0;
-    while (y < hot_dimension) : (y += 1) {
-        var x: u32 = 0;
-        while (x < hot_dimension) : (x += 1) {
+    const x: u32 = work.voxel_x;
+    const voxel_dimension: Vector3u = specular_atlas.voxel_dimension;
+
+    var z: u32 = 0;
+    while (z < voxel_dimension.z()) : (z += 1) {
+        var y: u32 = 0;
+        while (y < voxel_dimension.y()) : (y += 1) {
             const specular_tile: LightAtlasTexel =
                 specular_atlas.getTileClamped(@intCast(x), @intCast(y), @intCast(z), 0, 0);
 
@@ -755,22 +758,21 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
             const box_center_position: Vector3 = solution.voxel_min_corner_hot.plus(
                 voxel_center_position.hadamardProduct(solution.voxel_cell_dimension),
             );
-            const entropy_index: u32 = z * hot_dimension + y + work.sample_point_entropy;
 
-            if (false) {
-                if (isInDebugVoxDim(x, hot_dimension) and
-                    isInDebugVoxDim(y, hot_dimension) and
-                    isInDebugVoxDim(z, hot_dimension))
-                {
-                    const box_radius: Vector3 = Vector3.new(1, 1, 1).scaledTo(0.1);
-                    pushDebugBox(
-                        solution,
-                        box_center_position.minus(box_radius),
-                        box_center_position.plus(box_radius),
-                        .new(1, 1, 1, 1),
-                    );
-                }
-            }
+            // if (false) {
+            //     if (isInDebugVoxDim(x, hot_dimension) and
+            //         isInDebugVoxDim(y, hot_dimension) and
+            //         isInDebugVoxDim(z, hot_dimension))
+            //     {
+            //         const box_radius: Vector3 = Vector3.new(1, 1, 1).scaledTo(0.1);
+            //         pushDebugBox(
+            //             solution,
+            //             box_center_position.minus(box_radius),
+            //             box_center_position.plus(box_radius),
+            //             .new(1, 1, 1, 1),
+            //         );
+            //     }
+            // }
 
             if (TEST_CAST) {
                 testCast(solution, specular_atlas, specular_tile, box_center_position);
@@ -795,17 +797,49 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
 
                     var sy: u32 = 0;
                     while (sy < (specular_atlas.tile_dimension.y() - 2)) : (sy += 1) {
-                        var sx: u32 = 0;
-                        while (sx < (specular_atlas.tile_dimension.x() - 2)) : (sx += 1) {
-                            const specular_texel: LightAtlasTexel =
-                                specular_atlas.getOffsetFromTexel(specular_tile, sx + 1, sy + 1);
-                            var weight: F32_4x = weights.weights[sy][sx];
+                        const specular_texel: LightAtlasTexel =
+                            specular_atlas.getOffsetFromTexel(specular_tile, 1, sy + 1);
 
-                            // TODO: Empirically, we need some removal of energy here, which seems like a bug.
-                            // We need to find out if it is or not!
-                            weight *= @splat(0.975);
-                            light_color = light_color.plus(V3_4x.fromColor3(specular_texel.value[0]).scaledToV(weight));
-                        }
+                        const texel_value: [*]align(1) F32_4x = @ptrCast(specular_texel.value);
+                        const s0: F32_4x = simd.loadF32_4x(texel_value + 0);
+                        const s1: F32_4x = simd.loadF32_4x(texel_value + 1);
+                        const s2: F32_4x = simd.loadF32_4x(texel_value + 2);
+
+                        const s3: F32_4x = simd.loadF32_4x(texel_value + 3);
+                        const s4: F32_4x = simd.loadF32_4x(texel_value + 4);
+                        const s5: F32_4x = simd.loadF32_4x(texel_value + 5);
+
+                        light_color.x += weights.weights[sy][0] * simd.broadcast4x(s0, 0);
+                        light_color.y += weights.weights[sy][0] * simd.broadcast4x(s0, 1);
+                        light_color.z += weights.weights[sy][0] * simd.broadcast4x(s0, 2);
+
+                        light_color.x += weights.weights[sy][1] * simd.broadcast4x(s0, 3);
+                        light_color.y += weights.weights[sy][1] * simd.broadcast4x(s1, 0);
+                        light_color.z += weights.weights[sy][1] * simd.broadcast4x(s1, 1);
+
+                        light_color.x += weights.weights[sy][2] * simd.broadcast4x(s1, 2);
+                        light_color.y += weights.weights[sy][2] * simd.broadcast4x(s1, 3);
+                        light_color.z += weights.weights[sy][2] * simd.broadcast4x(s2, 0);
+
+                        light_color.x += weights.weights[sy][3] * simd.broadcast4x(s2, 1);
+                        light_color.y += weights.weights[sy][3] * simd.broadcast4x(s2, 2);
+                        light_color.z += weights.weights[sy][3] * simd.broadcast4x(s2, 3);
+
+                        light_color.x += weights.weights[sy][4] * simd.broadcast4x(s3, 0);
+                        light_color.y += weights.weights[sy][4] * simd.broadcast4x(s3, 1);
+                        light_color.z += weights.weights[sy][4] * simd.broadcast4x(s3, 2);
+
+                        light_color.x += weights.weights[sy][5] * simd.broadcast4x(s3, 3);
+                        light_color.y += weights.weights[sy][5] * simd.broadcast4x(s4, 0);
+                        light_color.z += weights.weights[sy][5] * simd.broadcast4x(s4, 1);
+
+                        light_color.x += weights.weights[sy][6] * simd.broadcast4x(s4, 2);
+                        light_color.y += weights.weights[sy][6] * simd.broadcast4x(s4, 3);
+                        light_color.z += weights.weights[sy][6] * simd.broadcast4x(s5, 0);
+
+                        light_color.x += weights.weights[sy][7] * simd.broadcast4x(s5, 1);
+                        light_color.y += weights.weights[sy][7] * simd.broadcast4x(s5, 2);
+                        light_color.z += weights.weights[sy][7] * simd.broadcast4x(s5, 3);
                     }
 
                     light_color = light_color.transpose();
@@ -816,6 +850,9 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
 
             fillLightAtlasBorder(diffuse_atlas, x, y, z);
             fillLightAtlasBorder(specular_atlas, x, y, z);
+
+            // TODO: Check this as a source of entropy.
+            entropy_index +%= 234987;
         }
     }
 }
@@ -1003,7 +1040,12 @@ fn buildDiffuseLightMaps(
                 var sx: u32 = 0;
                 while (sx < (specular_atlas.tile_dimension.x() - 2)) : (sx += 1) {
                     const incoming: Vector3 = directionFromTxTy(specular_atlas.oxy_coefficient, sx + 1, sy + 1);
-                    const weight: f32 = math.clampf01(outgoing.dotProduct(incoming));
+                    var weight: f32 = math.clampf01(outgoing.dotProduct(incoming));
+
+                    // TODO: Empirically, we need some removal of energy here, which seems like a bug.
+                    // We need to find out if it is or not!
+                    // weight *= 0.975;
+                    weight *= 0.75;
 
                     const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty - 1][(tx - 1) / 4];
                     var temp: [4]f32 = weights.weights[sy][sx];
@@ -1179,7 +1221,9 @@ fn isInDebugVoxDim(v: u32, hot_dimension: u32) bool {
 pub fn initLighting(solution: *LightingSolution, arena: *MemoryArena, fundamental_unit: f32) void {
     solution.series = .seed(1234, null, null, null);
     solution.sampling_spheres = &sampling_spheres.light_sampling_sphere_table;
-    solution.works = arena.pushArray(LIGHT_LOOKUP_VOXEL_DIM, LightingWork, .aligned(64, false), @src());
+    // TODO: We could prrobably just get rid of this if we want to, actually - the per-frame arena could just push
+    // the LightingWork at that time.
+    solution.works = arena.pushArray(MAX_LIGHT_LOOKUP_VOXEL_DIM, LightingWork, .aligned(64, false), @src());
     solution.voxel_cell_dimension = .splat(fundamental_unit);
     solution.inverse_voxel_cell_dimension = solution.voxel_cell_dimension.divideFByMe(1);
 
@@ -1244,8 +1288,11 @@ pub fn endLightingComputation(
     defer TimedBlock.endFunction(@src(), .LightingTest);
 
     if (solution.lighting_enabled) {
+        const diffuse_atlas: *LightAtlas = &group.commands.diffuse_light_atlas;
+        const specular_atlas: *LightAtlas = &group.commands.specular_light_atlas;
+
         // TODO: Figure out where to cache this.
-        buildDiffuseLightMaps(solution, &group.commands.diffuse_light_atlas, &group.commands.specular_light_atlas);
+        buildDiffuseLightMaps(solution, diffuse_atlas, specular_atlas);
 
         if (solution.update_debug_lines) {
             solution.debug_line_count = 0;
@@ -1258,7 +1305,7 @@ pub fn endLightingComputation(
         // From the linear blend coeeficient t_irradiance_preservation between the two successive frames of irradiance data,
         // we "derive" two coefficients, one for the multiplication at the end that renormalizes, and one for the new ray
         // contributions. This is to avoid pre-multiplying the existing probes in a first pass.
-        const t_irradiance_preservation: f32 = 10.0 / 60.0;
+        const t_irradiance_preservation: f32 = 8.0 / 60.0;
         solution.t_update_blend = t_irradiance_preservation;
 
         // When doing long-term accumulation for testing, we turn off the linear blend and instead just set the
@@ -1273,7 +1320,7 @@ pub fn endLightingComputation(
 
         buildSpatialPartitionForLighting(solution);
 
-        const work_count: u32 = LIGHT_LOOKUP_VOXEL_DIM;
+        const work_count: u32 = specular_atlas.voxel_dimension.x();
         var work_index: u32 = 0;
         while (work_index < work_count) : (work_index += 1) {
             const work = &solution.works[work_index];

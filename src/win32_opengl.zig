@@ -22,7 +22,9 @@ const Vector3u = math.Vector3u;
 const Vector2u = math.Vector2u;
 
 const INTERNAL = shared.INTERNAL;
-const LIGHT_LOOKUP_VOXEL_DIM = lighting.LIGHT_LOOKUP_VOXEL_DIM;
+const LIGHT_LOOKUP_VOXEL_DIM_X = lighting.LIGHT_LOOKUP_VOXEL_DIM_X;
+const LIGHT_LOOKUP_VOXEL_DIM_Y = lighting.LIGHT_LOOKUP_VOXEL_DIM_Y;
+const LIGHT_LOOKUP_VOXEL_DIM_Z = lighting.LIGHT_LOOKUP_VOXEL_DIM_Z;
 
 pub const WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
 pub const WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092;
@@ -297,7 +299,11 @@ pub fn initOpenGL(
     }
 
     const LIGHT_COLOR_LOOKUP_SQUARE_DIM = 8 + 2;
-    const light_atlas_voxel_dim: Vector3u = .new(LIGHT_LOOKUP_VOXEL_DIM, LIGHT_LOOKUP_VOXEL_DIM, LIGHT_LOOKUP_VOXEL_DIM);
+    const light_atlas_voxel_dim: Vector3u = .new(
+        LIGHT_LOOKUP_VOXEL_DIM_X,
+        LIGHT_LOOKUP_VOXEL_DIM_Y,
+        LIGHT_LOOKUP_VOXEL_DIM_Z,
+    );
     const light_atlas_tile_dim: Vector2u = .new(LIGHT_COLOR_LOOKUP_SQUARE_DIM, LIGHT_COLOR_LOOKUP_SQUARE_DIM);
 
     open_gl.diffuse_light_atlas = .new(light_atlas_voxel_dim, light_atlas_tile_dim);

@@ -286,6 +286,7 @@ const MAX_LIGHT_OCCLUDER_COUNT = lighting.MAX_LIGHT_OCCLUDER_COUNT;
 const LIGHT_FLOOR_VALUE = lighting.LIGHT_FLOOR_VALUE;
 const Vector2 = math.Vector2;
 const Vector3 = math.Vector3;
+const Vector3u = math.Vector3u;
 const Vector4 = math.Vector4;
 const Vector2u = math.Vector2u;
 const Color = math.Color;
@@ -802,7 +803,13 @@ const shader_header_code =
     \\}
 ;
 
-fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: bool, lighting_disabled: bool) void {
+fn compileZBiasProgram(
+    open_gl: *OpenGL,
+    program: *ZBiasProgram,
+    depth_peel: bool,
+    lighting_disabled: bool,
+    voxel_dimension: Vector3u,
+) void {
     var defines: [1024]u8 = undefined;
     const defines_length = shared.formatString(
         defines.len,
@@ -815,7 +822,7 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\#define LIGHTING_DISABLED %d
         \\#define MAX_LIGHT_INTENSITY %f
         \\#define LIGHT_FLOOR_VALUE %f
-        \\#define LIGHT_LOOKUP_VOXEL_DIM %u
+        \\#define LIGHT_LOOKUP_VOXEL_DIM vec3(%u, %u, %u)
         \\#define DIFFUSE_TILE_DIM_X %u
         \\#define DIFFUSE_TILE_DIM_Y %u
         \\#define SPECULAR_TILE_DIM_X %u
@@ -828,7 +835,9 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
             @as(i32, @intCast(@intFromBool(lighting_disabled))),
             MAX_LIGHT_INTENSITY,
             LIGHT_FLOOR_VALUE,
-            @as(u64, @intCast(LIGHT_LOOKUP_VOXEL_DIM)),
+            voxel_dimension.x(),
+            voxel_dimension.y(),
+            voxel_dimension.z(),
             @as(u64, @intCast(open_gl.diffuse_light_atlas.tile_dimension.x())),
             @as(u64, @intCast(open_gl.diffuse_light_atlas.tile_dimension.y())),
             @as(u64, @intCast(open_gl.specular_light_atlas.tile_dimension.x())),
@@ -996,19 +1005,19 @@ fn compileZBiasProgram(open_gl: *OpenGL, program: *ZBiasProgram, depth_peel: boo
         \\
         \\vec4 SampleLighting(vec2 Oct, vec3 VoxelI, vec3 dVoxelI)
         \\{
-        \\  vec2 OctExteriorUVDim = vec2(
-        \\    1.0 / Square(LIGHT_LOOKUP_VOXEL_DIM),
-        \\    1.0 / LIGHT_LOOKUP_VOXEL_DIM);
+        \\  float voxel_xy_stride = LIGHT_LOOKUP_VOXEL_DIM.x * LIGHT_LOOKUP_VOXEL_DIM.y;
+        \\  float voxel_z_stride = LIGHT_LOOKUP_VOXEL_DIM.z;
+        \\  vec2 OctExteriorUVDim = vec2(1.0 / voxel_xy_stride, 1.0 / voxel_z_stride);
         \\  vec2 OctMapInteriorUVDimDiffuse = vec2(
-        \\    (DIFFUSE_TILE_DIM_X - 2.0) / (Square(LIGHT_LOOKUP_VOXEL_DIM) * DIFFUSE_TILE_DIM_X),
-        \\    (DIFFUSE_TILE_DIM_Y - 2.0) / (LIGHT_LOOKUP_VOXEL_DIM * DIFFUSE_TILE_DIM_Y));
+        \\    (DIFFUSE_TILE_DIM_X - 2.0) / (voxel_xy_stride * DIFFUSE_TILE_DIM_X),
+        \\    (DIFFUSE_TILE_DIM_Y - 2.0) / (voxel_z_stride * DIFFUSE_TILE_DIM_Y));
         \\  vec2 OctMapInteriorUVDimSpecular = vec2(
-        \\    (SPECULAR_TILE_DIM_X - 2.0) / (Square(LIGHT_LOOKUP_VOXEL_DIM) * SPECULAR_TILE_DIM_X),
-        \\    (SPECULAR_TILE_DIM_Y - 2.0) / (LIGHT_LOOKUP_VOXEL_DIM * SPECULAR_TILE_DIM_Y));
+        \\    (SPECULAR_TILE_DIM_X - 2.0) / (voxel_xy_stride * SPECULAR_TILE_DIM_X),
+        \\    (SPECULAR_TILE_DIM_Y - 2.0) / (voxel_z_stride * SPECULAR_TILE_DIM_Y));
         \\
         \\  vec3 I = (VoxelI + dVoxelI);
         \\  vec2 OctMapCenterUV = vec2(
-        \\    (LIGHT_LOOKUP_VOXEL_DIM * I.y + I.x) * OctExteriorUVDim.x,
+        \\    (LIGHT_LOOKUP_VOXEL_DIM.x * I.y + I.x) * OctExteriorUVDim.x,
         \\    I.z * OctExteriorUVDim.y);
         \\  OctMapCenterUV += 0.5 * OctExteriorUVDim;
         \\
@@ -1821,8 +1830,20 @@ fn changeToSettings(open_gl: *OpenGL, settings: *RenderSettings) void {
         open_gl.depth_peel_count = open_gl.depth_peel_resolve_buffers.len;
     }
 
-    compileZBiasProgram(open_gl, &open_gl.z_bias_no_depth_peel, false, open_gl.current_settings.lighting_disabled);
-    compileZBiasProgram(open_gl, &open_gl.z_bias_depth_peel, true, open_gl.current_settings.lighting_disabled);
+    compileZBiasProgram(
+        open_gl,
+        &open_gl.z_bias_no_depth_peel,
+        false,
+        open_gl.current_settings.lighting_disabled,
+        open_gl.specular_light_atlas.voxel_dimension,
+    );
+    compileZBiasProgram(
+        open_gl,
+        &open_gl.z_bias_depth_peel,
+        true,
+        open_gl.current_settings.lighting_disabled,
+        open_gl.specular_light_atlas.voxel_dimension,
+    );
     compilePeelCompositeProgram(open_gl, &open_gl.peel_composite);
     compileFinalStretchProgram(open_gl, &open_gl.final_stretch);
     compileResolveMultisampleProgram(open_gl, &open_gl.resolve_multisample);

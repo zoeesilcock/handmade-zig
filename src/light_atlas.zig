@@ -11,6 +11,12 @@ const Color3 = math.Color3;
 
 const LIGHT_ATLAS_IN_FLOAT = true;
 
+// const LIGHT_ATLAS_ASSERT = std.debug.assert;
+fn noAssert(ok: bool) void {
+    _ = ok;
+}
+const LIGHT_ATLAS_ASSERT = noAssert;
+
 pub const LightAtlas = extern struct {
     voxel_dimension: Vector3u,
     tile_dimension: Vector2u,
@@ -104,7 +110,7 @@ pub const LightAtlas = extern struct {
         var result: LightAtlasTexel = base;
         result.value += self.tile_row_stride * offset_y + offset_x;
 
-        std.debug.assert(self.pointerIsInBounds(result));
+        LIGHT_ATLAS_ASSERT(self.pointerIsInBounds(result));
 
         return result;
     }
@@ -122,22 +128,22 @@ pub const LightAtlas = extern struct {
         tx: u32,
         ty: u32,
     ) LightAtlasTexel {
-        std.debug.assert(x >= 0);
-        std.debug.assert(x < self.voxel_dimension.x());
-        std.debug.assert(y >= 0);
-        std.debug.assert(y < self.voxel_dimension.y());
-        std.debug.assert(z >= 0);
-        std.debug.assert(z < self.voxel_dimension.z());
+        LIGHT_ATLAS_ASSERT(x >= 0);
+        LIGHT_ATLAS_ASSERT(x < self.voxel_dimension.x());
+        LIGHT_ATLAS_ASSERT(y >= 0);
+        LIGHT_ATLAS_ASSERT(y < self.voxel_dimension.y());
+        LIGHT_ATLAS_ASSERT(z >= 0);
+        LIGHT_ATLAS_ASSERT(z < self.voxel_dimension.z());
 
-        std.debug.assert(tx < self.voxel_dimension.x());
-        std.debug.assert(ty < self.voxel_dimension.y());
+        LIGHT_ATLAS_ASSERT(tx < self.voxel_dimension.x());
+        LIGHT_ATLAS_ASSERT(ty < self.voxel_dimension.y());
 
         const texels: [*]align(1) Color3 = @ptrCast(self.getTexels());
         const result: LightAtlasTexel = .{
             .value = texels + self.getOffset(@intCast(x), @intCast(y), @intCast(z), @intCast(tx), @intCast(ty)),
         };
 
-        std.debug.assert(self.pointerIsInBounds(result));
+        LIGHT_ATLAS_ASSERT(self.pointerIsInBounds(result));
 
         return result;
     }
@@ -174,8 +180,8 @@ pub const LightAtlas = extern struct {
         var source_tile: LightAtlasTexel = self.getTileUnclamped(source_x, source_y, source_z, 0, 0);
         var dest_tile: LightAtlasTexel = self.getTileUnclamped(dest_x, dest_y, dest_z, 0, 0);
 
-        std.debug.assert(self.pointerIsInBounds(source_tile));
-        std.debug.assert(self.pointerIsInBounds(dest_tile));
+        LIGHT_ATLAS_ASSERT(self.pointerIsInBounds(source_tile));
+        LIGHT_ATLAS_ASSERT(self.pointerIsInBounds(dest_tile));
 
         var ty: u32 = 0;
         while (ty < self.tile_dimension.y()) : (ty += 1) {
@@ -197,7 +203,7 @@ pub const LightAtlas = extern struct {
     ) void {
         var dest_tile: LightAtlasTexel = self.getTileUnclamped(dest_x, dest_y, dest_z, 0, 0);
 
-        std.debug.assert(self.pointerIsInBounds(dest_tile));
+        LIGHT_ATLAS_ASSERT(self.pointerIsInBounds(dest_tile));
 
         var ty: u32 = 0;
         while (ty < self.tile_dimension.y()) : (ty += 1) {

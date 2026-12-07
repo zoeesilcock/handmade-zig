@@ -19,6 +19,11 @@ fn mmMovemaskPs(input: Bool_4x) u8 {
     return mask;
 }
 
+pub fn loadF32_4x(value: *anyopaque) F32_4x {
+    const result: F32_4x = @as(*align(1) const [4]f32, @ptrCast(value)).*;
+    return result;
+}
+
 test "mmMovemaskPs sanity" {
     const all_ones: I32_4x = @splat(1);
     const all_zeroes: I32_4x = @splat(0);
@@ -329,8 +334,12 @@ pub const V3_4x = struct {
     }
 };
 
-fn shuffle4x(a: F32_4x, comptime s0: u2, comptime s1: u2, b: F32_4x, comptime s2: u2, comptime s3: u2) F32_4x {
+pub fn shuffle4x(a: F32_4x, comptime s0: u2, comptime s1: u2, b: F32_4x, comptime s2: u2, comptime s3: u2) F32_4x {
     return @shuffle(f32, a, b, @Vector(4, i32){ s0, s1, ~@as(i32, s2), ~@as(i32, s3) });
+}
+
+pub fn broadcast4x(a: F32_4x, comptime index: u2) F32_4x {
+    return shuffle4x(a, index, index, a, index, index);
 }
 
 pub const V4_4x = struct {
