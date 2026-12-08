@@ -585,12 +585,13 @@ pub fn updateAndRenderWorld(
     }
 
     const sim_bounds: Rectangle3 = .fromCenterDimension(
-        .zero(),
-        world_mode.standard_room_dimension.scaledTo(3),
+        world_mode.camera.simulation_center.offset,
+        world_mode.standard_room_dimension.scaledTo(4),
     );
 
-    // const focus_z: f32 = 0.5 * (world_mode.camera.expected_focus_min_z + world_mode.camera.expected_focus_max_z);
-    // const world_camera_rect: Rectangle3 = render_group.getCameraRectangleAtTarget(focus_z);
+    const focus_z: f32 = 0.5 * (world_mode.camera.expected_focus_min_z + world_mode.camera.expected_focus_max_z);
+    const world_camera_rect: Rectangle3 = render_group.getCameraRectangleAtTarget(focus_z);
+
     // const screen_bounds: Rectangle2 = .fromCenterDimension(.zero(), .new(
     //     world_camera_rect.max.x() - world_camera_rect.min.x(),
     //     world_camera_rect.max.y() - world_camera_rect.min.y(),
@@ -618,12 +619,24 @@ pub fn updateAndRenderWorld(
     // _ = light_bounds.min.setY(light_bounds.min.y() - 0.5 * adjustment_y);
     // _ = light_bounds.max.setY(light_bounds.max.y() + 0.5 * adjustment_y);
 
+    if (false) {
+        render_group.pushVolumeOutline(world_camera_rect, .new(1, 1, 0, 1), 0.1);
+        render_group.pushVolumeOutline(sim_bounds, .new(1, 1, 0, 1), 0.1);
+    }
+
+    const lighting_center: WorldPosition = world.mapIntoChunkSpace(
+        world_mode.world,
+        world_mode.camera.simulation_center,
+        world_camera_rect.getCenter(),
+    );
+    // const lighting_center: WorldPosition = world_mode.camera.simulation_center;
+
     lighting.beginLightingComputation(
         &world_mode.test_lighting,
         &render_group,
         world_mode.world,
         world_mode.camera.simulation_center,
-        delta_from_sim,
+        lighting_center,
         world_mode.updating_lighting,
     );
 

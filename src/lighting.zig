@@ -54,8 +54,8 @@ pub const MAX_LIGHT_BOX_COUNT = 2 * 8192;
 pub const MAX_LIGHT_PROBE_COUNT = 2 * 8192;
 pub const MAX_LIGHT_OCCLUDER_COUNT = 2 * 8192;
 
-pub const LIGHT_LOOKUP_VOXEL_DIM_X = 32;
-pub const LIGHT_LOOKUP_VOXEL_DIM_Y = 32;
+pub const LIGHT_LOOKUP_VOXEL_DIM_X = 24;
+pub const LIGHT_LOOKUP_VOXEL_DIM_Y = 16;
 pub const LIGHT_LOOKUP_VOXEL_DIM_Z = 16;
 pub const MAX_LIGHT_LOOKUP_VOXEL_DIM = 64;
 
@@ -106,6 +106,7 @@ pub const LightingSolution = struct {
 
     sampling_spheres: [*]LightSamplingSphere,
 
+    voxel_camera_offset: Vector3i,
     voxel_min_corner_hot: Vector3,
     voxel_cell_dimension: Vector3,
     inverse_voxel_cell_dimension: Vector3,
@@ -474,7 +475,7 @@ fn getVoxelIndex(solution: *LightingSolution, world_position: Vector3) Vector3i 
     var f_coord: Vector3 = solution.inverse_voxel_cell_dimension.hadamardProduct(
         world_position.minus(solution.voxel_min_corner_hot),
     );
-    const result: Vector3i = f_coord.f32ToI32();
+    const result: Vector3i = f_coord.floorToI32();
     return result;
 }
 
@@ -510,7 +511,7 @@ fn computeVoxelIrradianceAt(
     var f_coord: Vector3 = solution.inverse_voxel_cell_dimension.hadamardProduct(
         sample_position.minus(solution.voxel_min_corner_hot),
     ).minus(.new(0.5, 0.5, 0.5));
-    const voxel_index: Vector3i = f_coord.f32ToI32();
+    const voxel_index: Vector3i = f_coord.floorToI32();
     const b_coord: Vector3 = .fromV3i(voxel_index);
     const uvw: Vector3 = f_coord.minus(b_coord);
 
@@ -1221,7 +1222,7 @@ fn isInDebugVoxDim(v: u32, hot_dimension: u32) bool {
 pub fn initLighting(solution: *LightingSolution, arena: *MemoryArena, fundamental_unit: f32) void {
     solution.series = .seed(1234, null, null, null);
     solution.sampling_spheres = &sampling_spheres.light_sampling_sphere_table;
-    // TODO: We could prrobably just get rid of this if we want to, actually - the per-frame arena could just push
+    // TODO: We could probably just get rid of this if we want to, actually - the per-frame arena could just push
     // the LightingWork at that time.
     solution.works = arena.pushArray(MAX_LIGHT_LOOKUP_VOXEL_DIM, LightingWork, .aligned(64, false), @src());
     solution.voxel_cell_dimension = .splat(fundamental_unit);
@@ -1234,13 +1235,23 @@ pub fn beginLightingComputation(
     solution: *LightingSolution,
     group: *RenderGroup,
     world: *World,
-    origin_position: WorldPosition,
-    camera_offset_from_origin: Vector3,
+    sim_origin_position: WorldPosition,
+    origin_position_in: WorldPosition,
     enable_lighting: bool,
 ) void {
-    solution.lighting_enabled = enable_lighting;
+    var origin_position: WorldPosition = origin_position_in;
 
+    solution.lighting_enabled = enable_lighting;
     if (solution.lighting_enabled) {
+        var voxel_camera_offset: Vector3i =
+            solution.inverse_voxel_cell_dimension.hadamardProduct(origin_position.offset).roundToI32();
+        _ = voxel_camera_offset.setY(voxel_camera_offset.y() + 2);
+        const camera_offset: Vector3 = solution.voxel_cell_dimension.hadamardProduct(.fromV3i(voxel_camera_offset));
+        origin_position.offset = .new(0, 0, 0);
+
+        var delta_voxel: Vector3i = voxel_camera_offset.minus(solution.voxel_camera_offset);
+        solution.voxel_camera_offset = voxel_camera_offset;
+
         const center_moved: bool = !world_mod.areInSameChunk(world, &solution.last_origin_position, &origin_position);
         if (center_moved) {
             const voxel_cells_per_chunk: Vector3i = .new(
@@ -1254,26 +1265,30 @@ pub fn beginLightingComputation(
                 origin_position.chunk_y - solution.last_origin_position.chunk_y,
                 origin_position.chunk_z - solution.last_origin_position.chunk_z,
             );
-            const delta_voxel = voxel_cells_per_chunk.hadamardProduct(delta_chunk);
+            delta_voxel = delta_voxel.plus(voxel_cells_per_chunk.hadamardProduct(delta_chunk));
+        }
+        solution.last_origin_position = origin_position;
 
+        if (delta_voxel.x() != 0 or delta_voxel.y() != 0 or delta_voxel.y() != 0) {
             const commands: *RenderCommands = group.commands;
             commands.diffuse_light_atlas.blockCopy(delta_voxel);
             commands.specular_light_atlas.blockCopy(delta_voxel);
         }
-        solution.last_origin_position = origin_position;
 
         const hot_cell_count: Vector3u = group.commands.diffuse_light_atlas.voxel_dimension;
 
         const hot_dimension: Vector3 = Vector3.fromV3u(hot_cell_count).hadamardProduct(solution.voxel_cell_dimension);
-
         const inverse_hot_dimension: Vector3 = hot_dimension.divideFByMe(1);
 
-        _ = camera_offset_from_origin;
-
-        solution.voxel_min_corner_hot = origin_position.offset.negated().minus(hot_dimension.scaledTo(0.5));
+        solution.voxel_min_corner_hot = world_mod.subtractPositions(world, &origin_position, &sim_origin_position)
+            .plus(camera_offset)
+            .minus(hot_dimension.scaledTo(0.5));
         const hot_voxel_rect: Rectangle3 = .fromMinDimension(solution.voxel_min_corner_hot, hot_dimension);
 
-        group.pushVolumeOutline(hot_voxel_rect, .new(0, 1, 1, 1), 0.1);
+        if (false) {
+            group.pushVolumeOutline(hot_voxel_rect, .new(0, 1, 1, 1), 0.1);
+        }
+
         group.setLightBounds(hot_voxel_rect.min, inverse_hot_dimension);
         group.enableLighting(hot_voxel_rect);
     }

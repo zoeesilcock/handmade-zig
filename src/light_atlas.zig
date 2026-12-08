@@ -216,7 +216,11 @@ pub const LightAtlas = extern struct {
         }
     }
 
-    pub fn blockCopy(self: *LightAtlas, delta_voxel: Vector3i) void {
+    /// Rewrites the attlas contents so that each cell |x, y, z} grabs its contents from
+    /// |x + fetch_offset.x|y + fetch_offset.y|z + fetch_offset.z|.
+    pub fn blockCopy(self: *LightAtlas, fetch_offset: Vector3i) void {
+        const delta_voxel: Vector3i = fetch_offset;
+
         // TODO: If we wanted to speed this up, there are probably ways of doing this copy that work on entire
         // rows or columns at a time.
 

@@ -247,7 +247,7 @@ fn Vector3Type(comptime ScalarType: type) type {
             return self;
         }
 
-        pub fn u32ToF32(self: *Vector3u) Vector3 {
+        pub fn u32ToF32(self: *const Vector3u) Vector3 {
             return .new(
                 @floatFromInt(self.x()),
                 @floatFromInt(self.y()),
@@ -255,7 +255,7 @@ fn Vector3Type(comptime ScalarType: type) type {
             );
         }
 
-        pub fn f32ToU32(self: *Vector3) Vector3u {
+        pub fn f32ToU32(self: *const Vector3) Vector3u {
             return .new(
                 @floor(self.x()),
                 @floor(self.y()),
@@ -282,11 +282,19 @@ fn Vector3Type(comptime ScalarType: type) type {
             return @floor(value);
         }
 
-        pub fn f32ToI32(self: *Vector3) Vector3i {
+        pub fn floorToI32(self: *const Vector3) Vector3i {
             return .new(
                 floorReal32ToInt32(self.x()),
                 floorReal32ToInt32(self.y()),
                 floorReal32ToInt32(self.z()),
+            );
+        }
+
+        pub fn roundToI32(self: *const Vector3) Vector3i {
+            return .new(
+                @round(self.x()),
+                @round(self.y()),
+                @round(self.z()),
             );
         }
 
