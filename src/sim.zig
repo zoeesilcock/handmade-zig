@@ -661,10 +661,6 @@ pub fn isRoom(entity: *Entity) bool {
     return entity.brain_slot.type == @backingInt(BrainType.BrainRoom);
 }
 
-pub fn isLightProbe(entity: *Entity) bool {
-    return entity.brain_slot.type == @backingInt(BrainType.BrainLightProbe);
-}
-
 pub fn updateCameraForEntityMovement(
     world_ptr: *World,
     sim_region: *SimRegion,

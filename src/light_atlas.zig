@@ -57,7 +57,7 @@ pub const LightAtlas = extern struct {
     fn pointerIsInBounds(self: *LightAtlas, texel: LightAtlasTexel) bool {
         const check: usize = @intFromPtr(texel.value);
         const end: usize = @intFromPtr(self.texels) + self.getAtlasSize();
-        return check >= @intFromPtr(self.texels) and check <= end;
+        return check >= @intFromPtr(self.texels) and check < end;
     }
 
     pub fn getTexelSize(self: *LightAtlas) usize {
@@ -135,8 +135,8 @@ pub const LightAtlas = extern struct {
         LIGHT_ATLAS_ASSERT(z >= 0);
         LIGHT_ATLAS_ASSERT(z < self.voxel_dimension.z());
 
-        LIGHT_ATLAS_ASSERT(tx < self.voxel_dimension.x());
-        LIGHT_ATLAS_ASSERT(ty < self.voxel_dimension.y());
+        LIGHT_ATLAS_ASSERT(tx < self.tile_dimension.x());
+        LIGHT_ATLAS_ASSERT(ty < self.tile_dimension.y());
 
         const texels: [*]align(1) Color3 = @ptrCast(self.getTexels());
         const result: LightAtlasTexel = .{

@@ -3,10 +3,12 @@ const shared = @import("shared");
 const math = shared.math;
 const simd = shared.simd;
 const random = shared.random;
+const light_atlas = shared.light_atlas;
 
 // Types.
 const Vector3 = math.Vector3;
 const V3_4x = simd.V3_4x;
+const LightAtlas = light_atlas.LightAtlas;
 
 const SphereStore = struct {
     sample_direction: []V3_4x = undefined,
@@ -49,17 +51,32 @@ fn generatePoissonSamples(series: *random.Series, dest_count: u32, dest: [*]Vect
     }
 }
 
-pub fn generateLightingPattern(
+fn interleaveDirections(
     light_sampling_sphere_count: u32,
     ray_bundles_per_sphere: u32,
+    directions: []Vector3,
     spheres: []SphereStore,
-    allocator: std.mem.Allocator,
-) !void {
+) void {
+    var direction_from: []Vector3 = directions;
+    var sphere_index: u32 = 0;
+    while (sphere_index < light_sampling_sphere_count) : (sphere_index += 1) {
+        const sphere: *SphereStore = &spheres[sphere_index];
+        var bundle_index: u32 = 0;
+        while (bundle_index < ray_bundles_per_sphere) : (bundle_index += 1) {
+            sphere.sample_direction[bundle_index] = .new(
+                direction_from[0],
+                direction_from[1],
+                direction_from[2],
+                direction_from[3],
+            );
+            direction_from.ptr += 4;
+        }
+    }
+}
+
+pub fn generatePoissonDistribution(total_direction_count: u32, allocator: std.mem.Allocator) ![]Vector3 {
     var series: random.Series = .seed(1234, null, null, null);
 
-    std.log.info("\n", .{});
-
-    const total_direction_count: u32 = light_sampling_sphere_count * ray_bundles_per_sphere * 4;
     var directions: []Vector3 = try allocator.alloc(Vector3, total_direction_count);
     var displacements: []Vector3 = try allocator.alloc(Vector3, total_direction_count);
     // const used: []bool = try allocator.alloc(bool, total_direction_count);
@@ -153,22 +170,81 @@ pub fn generateLightingPattern(
         }
     }
 
-    var direction_from: []Vector3 = directions;
+    std.log.info("\n", .{});
+
+    return directions;
+}
+
+pub fn generatePoissonLightingPattern(
+    light_sampling_sphere_count: u32,
+    ray_bundles_per_sphere: u32,
+    spheres: []SphereStore,
+    allocator: std.mem.Allocator,
+) !void {
+    const total_direction_count: u32 = light_sampling_sphere_count * ray_bundles_per_sphere * 4;
+    const directions: []Vector3 = try generatePoissonDistribution(total_direction_count, allocator);
+    interleaveDirections(light_sampling_sphere_count, ray_bundles_per_sphere, directions, spheres);
+}
+
+pub fn generateOctahedralLightingPattern(
+    light_sampling_sphere_count: u32,
+    ray_bundles_per_sphere: u32,
+    spheres: []SphereStore,
+    allocator: std.mem.Allocator,
+) !void {
+    const atlas: LightAtlas = .new(.new(1, 1, 1), .new(10, 10));
+    const total_direction_count: u32 = light_sampling_sphere_count * ray_bundles_per_sphere * 4;
+    const input_directions: []Vector3 = try generatePoissonDistribution(total_direction_count, allocator);
+    const output_directions: []Vector3 = try allocator.alloc(Vector3, total_direction_count);
+
+    const dx: u32 = 8;
+    const dy: u32 = 8;
+
+    var out_dir: [*]Vector3 = output_directions.ptr;
     var sphere_index: u32 = 0;
     while (sphere_index < light_sampling_sphere_count) : (sphere_index += 1) {
-        const sphere: *SphereStore = &spheres[sphere_index];
+        // const sphere: *SphereStore = &spheres[sphere_index];
+
+        var tx: u32 = 0;
+        var ty: u32 = 0;
+
         var bundle_index: u32 = 0;
-        while (bundle_index < ray_bundles_per_sphere) : (bundle_index += 1) {
-            sphere.sample_direction[bundle_index] = .new(
-                direction_from[0],
-                direction_from[1],
-                direction_from[2],
-                direction_from[3],
-            );
-            direction_from.ptr += 4;
+        while (bundle_index < (4 * ray_bundles_per_sphere)) : (bundle_index += 1) {
+            const used: f32 = 10;
+            const match_x: u32 = tx + 1;
+            const match_y: u32 = ty + 1;
+
+            // TODO: Perturb this.
+            var pick: Vector3 = math.directionFromTxTy(atlas.oxy_coefficient, match_x, match_y);
+            var direction_index: u32 = 0;
+            while (direction_index < total_direction_count) : (direction_index += 1) {
+                const check: *Vector3 = &input_directions[direction_index];
+                if (check.x() != used) {
+                    const oxy = math.getOctahedralOffset(atlas.oct_dimension_coefficient, check.*);
+                    if (oxy.x() == match_x and oxy.y() == match_y) {
+                        pick = check.*;
+                        _ = check.setX(used);
+                        break;
+                    }
+                }
+            }
+
+            out_dir[0] = pick;
+            out_dir += 1;
+
+            tx += 1;
+            if (tx >= dx) {
+                tx = 0;
+                ty += 1;
+
+                if (ty >= dy) {
+                    ty = 0;
+                }
+            }
         }
     }
-    std.log.info("\n", .{});
+
+    interleaveDirections(light_sampling_sphere_count, ray_bundles_per_sphere, output_directions, spheres);
 }
 
 fn outputSpheres(
@@ -203,7 +279,7 @@ fn outputSpheres(
             const bundle: V3_4x = sphere.sample_direction[ray_budle_index];
 
             try writer.print(
-                "            .fromAxes(.{{ {d}, {d}, {d}, {d} }}, .{{ {d}, {d}, {d}, {d} }}, .{{ {d}, {d}, {d}, {d} }}),\n",
+                "            .fromAxes(.{{ {d:0.8}, {d:0.8}, {d:0.8}, {d:0.8} }}, .{{ {d:0.8}, {d:0.8}, {d:0.8}, {d:0.8} }}, .{{ {d:0.8}, {d:0.8}, {d:0.8}, {d:0.8} }}),\n",
                 .{
                     bundle.x[0],
                     bundle.x[1],
@@ -246,12 +322,12 @@ pub fn main(init: std.process.Init) !void {
             sphere.sample_direction = try allocator.alloc(V3_4x, ray_bundles_per_sphere);
         }
 
-        try generateLightingPattern(light_sampling_sphere_count, ray_bundles_per_sphere, spheres, allocator);
+        try generateOctahedralLightingPattern(light_sampling_sphere_count, ray_bundles_per_sphere, spheres, allocator);
 
         if (std.Io.Dir.cwd().createFile(init.io, dest_file_name, .{})) |dest_file| {
             defer dest_file.close(init.io);
 
-            var buf: [1024]u8 = undefined;
+            var buf: [10 * 1024]u8 = undefined;
             var file_writer = dest_file.writer(init.io, &buf);
             const writer = &file_writer.interface;
 

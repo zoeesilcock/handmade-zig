@@ -9,40 +9,24 @@ pub const U32_4x = @Vector(4, u32);
 pub const I32_4x = @Vector(4, i32);
 pub const Bool_4x = @Vector(4, bool);
 
-fn mmMovemaskPs(input: Bool_4x) u8 {
-    var mask: u8 = 0;
-    if (input[0]) mask |= 1;
-    if (input[1]) mask |= 2;
-    if (input[2]) mask |= 4;
-    if (input[3]) mask |= 8;
-
-    return mask;
-}
-
-pub fn loadF32_4x(value: *anyopaque) F32_4x {
-    const result: F32_4x = @as(*align(1) const [4]f32, @ptrCast(value)).*;
+pub fn loadF32_4x(value: *const anyopaque) F32_4x {
+    const result: F32_4x = @as(*align(1) const F32_4x, @ptrCast(value)).*;
     return result;
 }
 
-test "mmMovemaskPs sanity" {
-    const all_ones: I32_4x = @splat(1);
-    const all_zeroes: I32_4x = @splat(0);
-    const single_one: I32_4x = .{ 0, 0, 1, 0 };
-    try std.testing.expect(mmMovemaskPs(all_ones == single_one) != 0);
-    try std.testing.expectEqual(15, mmMovemaskPs(all_ones == all_ones));
-    try std.testing.expectEqual(0, mmMovemaskPs(all_ones == all_zeroes));
+pub fn storeF32_4x(value: F32_4x, address: *anyopaque) void {
+    @as(*align(1) F32_4x, @ptrCast(address)).* = value;
 }
-
 pub fn anyTrue(comparison: Bool_4x) bool {
-    return mmMovemaskPs(comparison) != 0;
+    return @reduce(.Or, comparison);
 }
 
 pub fn allTrue(comparison: Bool_4x) bool {
-    return mmMovemaskPs(comparison) == 15;
+    return @reduce(.And, comparison);
 }
 
 pub fn allFalse(comparison: Bool_4x) bool {
-    return mmMovemaskPs(comparison) == 0;
+    return !@reduce(.Or, comparison);
 }
 
 fn approxInvSquareRoot(input: F32_4x) F32_4x {
@@ -128,7 +112,7 @@ pub const V3_4x = struct {
 
     pub fn select(self: V3_4x, mask: Bool_4x, b: V3_4x) V3_4x {
         return .{
-            .x = @select(f32, mask, b.x, self.z),
+            .x = @select(f32, mask, b.x, self.x),
             .y = @select(f32, mask, b.y, self.y),
             .z = @select(f32, mask, b.z, self.z),
         };
@@ -170,22 +154,20 @@ pub const V3_4x = struct {
         // };
     }
 
-    pub fn lessThan(self: V3_4x, b: V3_4x) V3_4x {
-        const result: V3_4x = .{
-            .x = @floatFromInt(@intFromBool(self.x < b.x)),
-            .y = @floatFromInt(@intFromBool(self.y < b.y)),
-            .z = @floatFromInt(@intFromBool(self.z < b.z)),
+    pub fn lessThan(self: V3_4x, b: V3_4x) Bool3_4x {
+        return .{
+            .x = self.x < b.x,
+            .y = self.y < b.y,
+            .z = self.z < b.z,
         };
-        return result;
     }
 
-    pub fn lessThanOrEqualTo(self: V3_4x, b: V3_4x) V3_4x {
-        const result: V3_4x = .{
-            .x = @floatFromInt(@intFromBool(self.x <= b.x)),
-            .y = @floatFromInt(@intFromBool(self.y <= b.y)),
-            .z = @floatFromInt(@intFromBool(self.z <= b.z)),
+    pub fn lessThanOrEqualTo(self: V3_4x, b: V3_4x) Bool3_4x {
+        return .{
+            .x = self.x <= b.x,
+            .y = self.y <= b.y,
+            .z = self.z <= b.z,
         };
-        return result;
     }
 
     pub fn any3TrueInAtLeastOneLane(self: V3_4x) bool {
@@ -375,3 +357,9 @@ pub fn mmSetExpr(comptime method: anytype, args: anytype) F32_4x {
         @call(.auto, method, args),
     };
 }
+
+pub const Bool3_4x = struct {
+    x: Bool_4x,
+    y: Bool_4x,
+    z: Bool_4x,
+};

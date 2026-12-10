@@ -172,7 +172,7 @@ pub const PairwiseCollisionRule = extern struct {
     next_in_hash: ?*PairwiseCollisionRule,
 };
 
-pub fn playWorld(state: *State, max_light_probe_count: u32) void {
+pub fn playWorld(state: *State) void {
     state.setGameMode(.World);
 
     var world_mode: *GameModeWorld = state.mode_arena.pushStruct(
@@ -206,7 +206,7 @@ pub fn playWorld(state: *State, max_light_probe_count: u32) void {
         world_mode.typical_floor_height,
     );
 
-    world_mode.world = world.createWorld(chunk_dimension_in_meters, &state.mode_arena, max_light_probe_count);
+    world_mode.world = world.createWorld(chunk_dimension_in_meters, &state.mode_arena);
     state.mode = .{ .world = world_mode };
 
     world_gen.createWorld(world_mode, state.assets);

@@ -261,10 +261,6 @@ pub const RenderCommands = extern struct {
     index_count: u32,
     index_array: [*]u16 = undefined,
 
-    max_light_probe_count: u32,
-    light_probe_count: u32,
-    light_probe_position: [*]Vector3, // [max_light_probe_count]
-
     diffuse_light_atlas: LightAtlas,
     specular_light_atlas: LightAtlas,
 
@@ -535,17 +531,6 @@ pub const RenderGroup = extern struct {
     pub fn enableLighting(self: *RenderGroup, light_bounds: Rectangle3) void {
         self.lighting_enabled = true;
         self.light_bounds = light_bounds;
-    }
-
-    pub fn pushLightProbe(self: *RenderGroup, position: Vector3) void {
-        const commands: *RenderCommands = self.commands;
-
-        if (commands.light_probe_count < commands.max_light_probe_count) {
-            commands.light_probe_position[commands.light_probe_count] = position;
-            commands.light_probe_count += 1;
-        } else {
-            @panic("Out of light probe slots");
-        }
     }
 
     pub fn allResourcesPresent(self: *RenderGroup) bool {

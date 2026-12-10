@@ -281,7 +281,6 @@ const RenderEntryFullClear = renderer.RenderEntryFullClear;
 const LIGHT_DATA_WIDTH = lighting.LIGHT_DATA_WIDTH;
 const MAX_LIGHT_INTENSITY = lighting.MAX_LIGHT_INTENSITY;
 const LIGHT_LOOKUP_VOXEL_DIM = lighting.LIGHT_LOOKUP_VOXEL_DIM;
-const MAX_LIGHT_PROBE_COUNT = lighting.MAX_LIGHT_PROBE_COUNT;
 const MAX_LIGHT_OCCLUDER_COUNT = lighting.MAX_LIGHT_OCCLUDER_COUNT;
 const LIGHT_FLOOR_VALUE = lighting.LIGHT_FLOOR_VALUE;
 const Vector2 = math.Vector2;
@@ -461,7 +460,6 @@ pub const OpenGL = extern struct {
     final_stretch: OpenGLProgramCommon = undefined,
     resolve_multisample: ResolveMultisampleProgram = undefined,
 
-    light_probe_position: [MAX_LIGHT_PROBE_COUNT]Vector3 = undefined,
     light_occluders: [MAX_LIGHT_OCCLUDER_COUNT]renderer.LightingBox = undefined,
 
     diffuse_light_atlas: light_atlas.LightAtlas,
@@ -2102,10 +2100,6 @@ pub fn beginFrame(
     commands.index_count = 0;
     commands.vertex_array = open_gl.vertex_array;
     commands.index_array = open_gl.index_array;
-
-    commands.max_light_probe_count = MAX_LIGHT_PROBE_COUNT;
-    commands.light_probe_count = 0;
-    commands.light_probe_position = &open_gl.light_probe_position;
 
     commands.diffuse_light_atlas = open_gl.diffuse_light_atlas;
     commands.specular_light_atlas = open_gl.specular_light_atlas;

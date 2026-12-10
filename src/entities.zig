@@ -239,9 +239,6 @@ pub const Entity = extern struct {
     ground_cover_count: u32,
     ground_cover: [ENTITY_MAX_GROUND_COVER]GroundCover,
 
-    light_probe_clear: bool,
-    light_probe_index: u32,
-
     pub fn isDeleted(self: *const Entity) bool {
         return self.hasFlag(EntityFlags.Deleted.toInt());
     }
@@ -774,51 +771,10 @@ pub fn updateAndRenderEntities(
                             );
                         }
                     }
-
-                    // TODO: We can probably remove light probes entirely now!
-                    if (entity.light_probe_index != 0) {
-                        std.debug.assert(sim.isLightProbe(entity));
-
-                        if (false) {
-                            // The light probe clear is necessary, rather than doing a positional delta, because we cannot
-                            // guarantee that the local coordinate position (which is the on that is tracked by the
-                            // lighting system) is actually going to be different when we move things around, it could
-                            // just  happen to be in the same relative position to the sim region center on twop subsequent
-                            // frames even though it has been assigned to a totally different entity on the second frame.
-                            render_group.setLightProbePosition(
-                                entity.light_probe_index,
-                                entity.position,
-                                entity.light_probe_clear,
-                            );
-                            entity.light_probe_clear = false;
-                        } else {
-                            render_group.pushLightProbe(entity.position);
-                        }
-
-                        if (global_config.Lighting_ShowProbes) {
-                            const color: Color = .new(1, 1, 1, 1);
-                            // color = handmade.getDebugColor4(entity.light_probe_index, null);
-                            render_group.pushCube(
-                                render_group.white_texture,
-                                entity.position,
-                                .splat(0.04),
-                                color,
-                                null,
-                                null,
-                                0,
-                            );
-                        }
-                    }
                 }
             }
         }
     }
-
-    DebugInterface.debugBeginDataBlock(@src(), "Lighting");
-    {
-        DebugInterface.debugValue(@src(), &opt_render_group.?.commands.light_probe_count, "LightProbeCount");
-    }
-    DebugInterface.debugEndDataBlock(@src());
 }
 
 fn stompOnEntity(
@@ -901,10 +857,6 @@ pub fn fillUnpackedEntity(entity: *Entity, sim_region: *SimRegion, assets: *Asse
     _ = sim_region;
 
     var cover_series: random.Series = .seedOffset(entity.id.value);
-
-    if (entity.light_probe_index != 0) {
-        entity.light_probe_clear = true;
-    }
 
     var cover_index: u32 = 0;
     var cover_spec_index: u32 = 0;

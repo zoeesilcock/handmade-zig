@@ -68,7 +68,7 @@ zig build run-raytracer -Dpackage=Raytracer
 
 ### Generate sampling spheres
 ```
-zig build -Dpackage=GenerateSamplingSpheres -Doptimize=ReleaseSafe generate-sampling-spheres -- 16 18 src/sampling_spheres_generated.zig
+zig build -Dpackage=GenerateSamplingSpheres -Doptimize=ReleaseSafe generate-sampling-spheres -- 16 16 src/sampling_spheres_generated.zig
 ```
 
 

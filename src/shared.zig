@@ -25,6 +25,7 @@ pub const asset = @import("asset.zig");
 pub const image = @import("image.zig");
 pub const simd = @import("simd.zig");
 pub const random = @import("random.zig");
+pub const light_atlas = @import("light_atlas.zig");
 const audio = @import("audio.zig");
 const cutscene = @import("cutscene.zig");
 const debug = @import("debug.zig");

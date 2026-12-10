@@ -1921,3 +1921,27 @@ pub fn unitVectorFromOctahedral(o: Vector2) Vector3 {
 
     return result;
 }
+
+pub fn directionFromTxTy(oxy_coefficient: Vector2, tx: u32, ty: u32) Vector3 {
+    var o_xy: Vector2 = .new(
+        oxy_coefficient.x() * @as(f32, @floatFromInt(tx - 1)),
+        oxy_coefficient.y() * @as(f32, @floatFromInt(ty - 1)),
+    );
+    o_xy = o_xy.scaledTo(2).minus(.new(1, 1));
+
+    const sample_direction: Vector3 = unitVectorFromOctahedral(o_xy);
+    return sample_direction;
+}
+
+pub fn getOctahedralOffset(oct_dimension_coefficient: Vector2, direction: Vector3) Vector2u {
+    var uv: Vector2 = octahedralFromUnitVector(direction);
+    uv = uv.plus(.new(1, 1)).scaledTo(0.5);
+
+    const i: Vector2 = oct_dimension_coefficient.hadamardProduct(uv).plus(.new(1.5, 1.5));
+    const result: Vector2u = .new(
+        intrinsics.floorReal32ToUInt32(i.x()),
+        intrinsics.floorReal32ToUInt32(i.y()),
+    );
+
+    return result;
+}

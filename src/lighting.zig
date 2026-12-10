@@ -51,7 +51,6 @@ const LIGHT_SAMPLING_TOTAL_RAYS_PER_SPHERE = sampling_spheres.LIGHT_SAMPLING_TOT
 const INTERNAL = shared.INTERNAL;
 
 pub const MAX_LIGHT_BOX_COUNT = 2 * 8192;
-pub const MAX_LIGHT_PROBE_COUNT = 2 * 8192;
 pub const MAX_LIGHT_OCCLUDER_COUNT = 2 * 8192;
 
 pub const LIGHT_LOOKUP_VOXEL_DIM_X = 24;
@@ -66,7 +65,6 @@ pub const LIGHT_TEST_ACCUMULATION_COUNT = 1024;
 pub const MAX_LIGHT_EMISSION = 25.0;
 
 const TEST_EDGE_COLORING = false;
-const TEST_CAST = false;
 const TEST_SPHERE = false;
 
 const SLOW = shared.SLOW;
@@ -159,15 +157,6 @@ pub const LightingPoint = extern struct {
     pack_index: u32,
 };
 
-const RaycastResult = struct {
-    position: V3_4x = .splat(@splat(0)),
-    normal: V3_4x = .splat(@splat(0)),
-    reflection_color: V3_4x = .splat(@splat(0)),
-
-    t_ray: F32_4x = @splat(0),
-    emission: F32_4x = @splat(0),
-};
-
 fn testFunc(dir: Vector3) f32 {
     return 3.0 * dir.x() + 2.0 * dir.y() - 0.5 * dir.z() * dir.z();
 }
@@ -218,9 +207,20 @@ fn raycast(
     work: *LightingWork,
     ray_origin: V3_4x,
     ray_direction: V3_4x,
+    diffuse_atlas: *LightAtlas,
+    specular_atlas: *LightAtlas,
+    specular_texel: LightAtlasTexel,
     debugging: bool,
-) RaycastResult {
+) void {
+    _ = specular_atlas;
+
     const solution: *LightingSolution = work.solution;
+    const t_update_blend: f32 = solution.t_update_blend;
+
+    // TOOD: Make this procedural in some way, since we don't want to add moonlight in areas that aren't outside.
+    const moon_color: Color3 = Color3.new(0.1, 0.8, 1.0).scaledTo(0.1);
+    const moon_direction: Vector3 = Vector3.new(0.25, -0.25, 1).normalizeOrZero();
+
     work.total_casts_initiated += 1;
 
     var depth: u32 = 0;
@@ -239,6 +239,21 @@ fn raycast(
     var hit_box_radius: V3_4x = .splat(zero);
     var hit_reflection_color: V3_4x = .splat(zero);
     var hit_emission: F32_4x = @splat(0);
+
+    // if (false) {
+    //     if (debug_this) {
+    //         const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
+    //         pushDebugLine(
+    //             solution,
+    //             light_probe_position,
+    //             if (hit)
+    //                 ray.position.getComponent(sub_ray)
+    //             else
+    //                 light_probe_position.plus(sample_direction.scaledTo(0.25)),
+    //             if (hit) .new(0, 1, 1, 1) else .new(1, 1, 0, 1),
+    //         );
+    //     }
+    // }
 
     while (depth > 0) {
         depth -= 1;
@@ -316,6 +331,9 @@ fn raycast(
     const unscaled_direction: V3_4x = hit_position.minus(hit_box_center);
     const scaled_direction: V3_4x = hit_box_inv_radius.hadamardProduct(unscaled_direction);
 
+    // TODO: We can probably get rid of this normal computation entirely because we know we just need the attenuation
+    // factor and the tx/ty, so we can just compute those directly and potentially save work.
+
     const x_mask: Bool_4x = (scaled_direction.x <= scaled_direction.y) & (scaled_direction.x <= scaled_direction.z);
     const y_mask: Bool_4x = (scaled_direction.y < scaled_direction.x) & (scaled_direction.y <= scaled_direction.z);
     const z_mask: Bool_4x = (scaled_direction.z < scaled_direction.x) & (scaled_direction.z < scaled_direction.y);
@@ -335,15 +353,59 @@ fn raycast(
         @select(f32, z_mask, signed_z, zero_f),
     );
 
-    var result: RaycastResult = .{};
+    var transfer_pps: [4]Color3 = @splat(.zero());
 
-    result.position = hit_position;
-    result.t_ray = t_ray;
-    result.normal = hit_normal;
-    result.reflection_color = hit_reflection_color;
-    result.emission = hit_emission;
+    var sub_ray: u32 = 0;
+    while (sub_ray < 4) : (sub_ray += 1) {
+        const t_hit: Bool_4x = @as(F32_4x, @splat(std.math.floatMax(f32))) != t_ray;
+        const hit: bool = @as([4]bool, t_hit)[sub_ray];
+        const emission_direction: Vector3 = ray_direction.getComponent(sub_ray).negated();
 
-    return result;
+        if (hit) {
+            const probe_sample_position: Vector3 = hit_position.getComponent(sub_ray);
+            const probe_sample_normal: Vector3 = hit_normal.getComponent(sub_ray);
+            const sample_reflection_color: Vector3 = hit_reflection_color.getComponent(sub_ray);
+            const emission: f32 = @as([4]f32, hit_emission)[sub_ray];
+
+            const reflection_falloff: f32 = (1.0 - emission) *
+                math.clampf01(probe_sample_normal.dotProduct(emission_direction));
+
+            const light_sample: Color3 = computeVoxelIrradianceAt(
+                solution,
+                diffuse_atlas,
+                probe_sample_position,
+                probe_sample_normal,
+                emission_direction,
+            );
+            transfer_pps[sub_ray] = light_sample.hadamardProduct(sample_reflection_color.toColor3())
+                .scaledTo(reflection_falloff).plus(
+                sample_reflection_color.toColor3().scaledTo(emission),
+            );
+        } else {
+            transfer_pps[sub_ray] = moon_color.scaledTo(math.clampf01(moon_direction.dotProduct(emission_direction.negated())));
+        }
+    }
+
+    const texel_value: [*]align(1) F32_4x = @ptrCast(specular_texel.value);
+    var s0: F32_4x = simd.loadF32_4x(texel_value + 0);
+    var s1: F32_4x = simd.loadF32_4x(texel_value + 1);
+    var s2: F32_4x = simd.loadF32_4x(texel_value + 2);
+
+    const transfer_value: [*]align(1) F32_4x = @ptrCast(&transfer_pps);
+    const t0: F32_4x = simd.loadF32_4x(transfer_value + 0);
+    const t1: F32_4x = simd.loadF32_4x(transfer_value + 1);
+    const t2: F32_4x = simd.loadF32_4x(transfer_value + 2);
+
+    const blend: F32_4x = @splat(t_update_blend);
+    const inverse_blend: F32_4x = @splat(1.0 - t_update_blend);
+
+    s0 = inverse_blend * s0 + blend * t0;
+    s1 = inverse_blend * s1 + blend * t1;
+    s2 = inverse_blend * s2 + blend * t2;
+
+    simd.storeF32_4x(s0, texel_value + 0);
+    simd.storeF32_4x(s1, texel_value + 1);
+    simd.storeF32_4x(s2, texel_value + 2);
 }
 
 fn pushDebugLine(solution: *LightingSolution, from_position: Vector3, to_position: Vector3, color: Color) void {
@@ -516,7 +578,7 @@ fn computeVoxelIrradianceAt(
     const uvw: Vector3 = f_coord.minus(b_coord);
 
     const direction: Vector3 = sample_normal;
-    const t: Vector2u = getOctahedralOffset(diffuse_atlas.oct_dimension_coefficient, direction);
+    const t: Vector2u = math.getOctahedralOffset(diffuse_atlas.oct_dimension_coefficient, direction);
     const tx: u32 = t.x();
     const ty: u32 = t.y();
 
@@ -568,10 +630,6 @@ fn fullCast(
     const diffuse_atlas: *LightAtlas = &commands.diffuse_light_atlas;
     const specular_atlas: *LightAtlas = &commands.specular_light_atlas;
 
-    // TOOD: Make this procedural in some way, since we don't want to add moonlight in areas that aren't outside.
-    const moon_color: Color3 = Color3.new(0.1, 0.8, 1.0).scaledTo(0.1);
-    const moon_direction: Vector3 = Vector3.new(0.25, -0.25, 1).normalizeOrZero();
-
     // TODO: We should probably ask for places other than the pure center of the voxel.
     const light_probe_position: Vector3 = voxel_center_position;
     const ray_origin: V3_4x = .fromVector3(light_probe_position);
@@ -587,76 +645,42 @@ fn fullCast(
     }
 
     const direction_sample_index: u32 = entropy_index & LIGHT_SAMPLING_SPHERE_MASK;
+    std.debug.assert(direction_sample_index < LIGHT_SAMPLING_SPHERE_COUNT);
     const sampling_sphere: *LightSamplingSphere = &solution.sampling_spheres[direction_sample_index];
-    const ray_bundle_count: u32 = sampling_sphere.sample_direction.len;
-    // const ray_weight: f32 = 1 / (@as(f32, @floatFromInt(ray_bundle_count)) * 4);
-
-    // const n_closest_lights: [8]*LightingBox = undefined;
-    //findClosestLights(&n_closest_lights);
-    // const bias_towards_light: *LightingBox = n_closest_lights[light_probe_index + work.light_point_entropy & 7];
-    // const bias_towards_light: *LightingBox = getLightLeafForPosition(solution, light_probe_position, false);
-
-    // TODO: Actually pick four random points on the light volume.
-    // const point_on_light: V3_4x = .fromVector3(bias_towards_light.position);
-    // var ray_direction: V3_4x = point_on_light.minus(ray_origin).approxNormalizeOrUp();
 
     var ray_bundle_index: u32 = 0;
-    // TODO: Add padding and increase by one to account for the extra slot used by the light bias.
-    while (ray_bundle_index < ray_bundle_count) : (ray_bundle_index += 1) {
-        const ray_direction: V3_4x = sampling_sphere.sample_direction[ray_bundle_index];
-        const ray: RaycastResult = raycast(work, ray_origin, ray_direction, false);
-        const t_hit: Bool_4x = @as(F32_4x, @splat(std.math.floatMax(f32))) != ray.t_ray;
+    var sy: u32 = 0;
+    while (sy < (specular_atlas.tile_dimension.y() - 2)) : (sy += 1) {
+        const specular_texel_a: LightAtlasTexel =
+            specular_atlas.getOffsetFromTexel(tile, 1, sy + 1);
+        const specular_texel_b: LightAtlasTexel =
+            specular_atlas.getOffsetFromTexel(tile, 5, sy + 1);
 
-        var sub_ray: u32 = 0;
-        while (sub_ray < 4) : (sub_ray += 1) {
-            const hit: bool = @as([4]bool, t_hit)[sub_ray];
+        var sample_direction_a: V3_4x = sampling_sphere.sample_direction[ray_bundle_index];
+        ray_bundle_index += 1;
+        var sample_direction_b: V3_4x = sampling_sphere.sample_direction[ray_bundle_index];
+        ray_bundle_index += 1;
 
-            if (false) {
-                if (debug_this) {
-                    const sample_direction: Vector3 = ray_direction.getComponent(sub_ray);
-                    pushDebugLine(
-                        solution,
-                        light_probe_position,
-                        if (hit)
-                            ray.position.getComponent(sub_ray)
-                        else
-                            light_probe_position.plus(sample_direction.scaledTo(0.25)),
-                        if (hit) .new(0, 1, 1, 1) else .new(1, 1, 0, 1),
-                    );
-                }
-            }
+        std.debug.assert(ray_bundle_index <= LIGHT_SAMPLING_RAY_BUNDLES_PER_SPHERE);
 
-            var transfer_pps: Color3 = .zero();
-            const emission_direction: Vector3 = ray_direction.getComponent(sub_ray).negated();
+        if (false) {
+            sample_direction_a = .new(
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 1, sy + 1),
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 2, sy + 1),
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 3, sy + 1),
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 4, sy + 1),
+            );
 
-            if (hit) {
-                const probe_sample_position: Vector3 = ray.position.getComponent(sub_ray);
-                const probe_sample_normal: Vector3 = ray.normal.getComponent(sub_ray);
-                const sample_reflection_color: Vector3 = ray.reflection_color.getComponent(sub_ray);
-                const emission: f32 = @as([4]f32, ray.emission)[sub_ray];
-
-                const reflection_falloff: f32 = (1.0 - emission) *
-                    math.clampf01(probe_sample_normal.dotProduct(emission_direction));
-
-                const light_sample: Color3 = computeVoxelIrradianceAt(
-                    solution,
-                    diffuse_atlas,
-                    probe_sample_position,
-                    probe_sample_normal,
-                    emission_direction,
-                );
-                transfer_pps = light_sample.hadamardProduct(sample_reflection_color.toColor3())
-                    .scaledTo(reflection_falloff).plus(
-                    sample_reflection_color.toColor3().scaledTo(emission),
-                );
-            } else {
-                transfer_pps = moon_color.scaledTo(math.clampf01(moon_direction.dotProduct(emission_direction.negated())));
-            }
-
-            const oct_offset = getOctahedralOffset(specular_atlas.oct_dimension_coefficient, emission_direction.negated());
-            const light_distance: f32 = @as([4]f32, ray.t_ray)[sub_ray];
-            updateVoxel(specular_atlas, tile, oct_offset, solution.t_update_blend, transfer_pps, light_distance);
+            sample_direction_b = .new(
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 5, sy + 1),
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 6, sy + 1),
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 7, sy + 1),
+                math.directionFromTxTy(specular_atlas.oxy_coefficient, 8, sy + 1),
+            );
         }
+
+        raycast(work, ray_origin, sample_direction_a, diffuse_atlas, specular_atlas, specular_texel_a, false);
+        raycast(work, ray_origin, sample_direction_b, diffuse_atlas, specular_atlas, specular_texel_b, false);
     }
 }
 
@@ -775,9 +799,7 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
             //     }
             // }
 
-            if (TEST_CAST) {
-                testCast(solution, specular_atlas, specular_tile, box_center_position);
-            } else if (TEST_SPHERE) {
+            if (TEST_SPHERE) {
                 testSphere(solution, specular_atlas, specular_tile, box_center_position);
             } else {
                 fullCast(work, specular_tile, box_center_position, entropy_index);
@@ -1034,13 +1056,13 @@ fn buildDiffuseLightMaps(
     while (ty < (diffuse_atlas.tile_dimension.y() - 1)) : (ty += 1) {
         var tx: u32 = 1;
         while (tx < (diffuse_atlas.tile_dimension.x() - 1)) : (tx += 1) {
-            const outgoing: Vector3 = directionFromTxTy(diffuse_atlas.oxy_coefficient, tx, ty);
+            const outgoing: Vector3 = math.directionFromTxTy(diffuse_atlas.oxy_coefficient, tx, ty);
 
             var sy: u32 = 0;
             while (sy < (specular_atlas.tile_dimension.y() - 2)) : (sy += 1) {
                 var sx: u32 = 0;
                 while (sx < (specular_atlas.tile_dimension.x() - 2)) : (sx += 1) {
-                    const incoming: Vector3 = directionFromTxTy(specular_atlas.oxy_coefficient, sx + 1, sy + 1);
+                    const incoming: Vector3 = math.directionFromTxTy(specular_atlas.oxy_coefficient, sx + 1, sy + 1);
                     var weight: f32 = math.clampf01(outgoing.dotProduct(incoming));
 
                     // TODO: Empirically, we need some removal of energy here, which seems like a bug.
@@ -1072,101 +1094,6 @@ fn updateVoxel(
     texel.value[0] = texel.value[0].lerp(light_color, t_update_blend);
 }
 
-fn directionFromTxTy(oxy_coefficient: Vector2, tx: u32, ty: u32) Vector3 {
-    var o_xy: Vector2 = .new(
-        oxy_coefficient.x() * @as(f32, @floatFromInt(tx - 1)),
-        oxy_coefficient.y() * @as(f32, @floatFromInt(ty - 1)),
-    );
-    o_xy = o_xy.scaledTo(2).minus(.new(1, 1));
-
-    const sample_direction: Vector3 = math.unitVectorFromOctahedral(o_xy);
-    return sample_direction;
-}
-
-fn getOctahedralOffset(oct_dimension_coefficient: Vector2, direction: Vector3) Vector2u {
-    var uv: Vector2 = math.octahedralFromUnitVector(direction);
-    uv = uv.plus(.new(1, 1)).scaledTo(0.5);
-
-    const i: Vector2 = oct_dimension_coefficient.hadamardProduct(uv).plus(.new(1.5, 1.5));
-    const result: Vector2u = .new(
-        intrinsics.floorReal32ToUInt32(i.x()),
-        intrinsics.floorReal32ToUInt32(i.y()),
-    );
-
-    return result;
-}
-
-fn testCast(
-    solution: *LightingSolution,
-    specular_atlas: *LightAtlas,
-    tile: LightAtlasTexel,
-    cast_position: Vector3,
-) void {
-    var work: LightingWork = .{
-        .solution = solution,
-        .commands = undefined,
-        .voxel_x = 0,
-        .sample_point_entropy = 0,
-        .light_point_entropy = 0,
-    };
-
-    const light_box: *LightingBox = getLightLeafForPosition(solution, solution.debug_light_position, false);
-
-    // const light_box: *LightingBox = getLightLeafForPosition(solution, cast_position, false);
-    const light_position: Vector3 = light_box.position;
-    var light_color: Color3 = Color3.new(1, 1, 1).scaledTo(MAX_LIGHT_INTENSITY);
-
-    var cast_direction: Vector3 = light_position.minus(cast_position);
-    const t_max: f32 = cast_direction.length();
-    cast_direction = cast_direction.normalizeOrZero();
-
-    const probe_position4x: V3_4x = .fromVector3(cast_position);
-    const cast_direction4x: V3_4x = .fromVector3(cast_direction);
-
-    const is_test_cast: bool = false; //t_max < 3;
-
-    const cast: RaycastResult = raycast(&work, probe_position4x, cast_direction4x, false);
-    const hit_light: bool = cast.emission[0] > 0;
-    var line_color: Color = if (hit_light) .new(1, 1, 0, 1) else .new(0, 0, 0, 1);
-    const hit_position: Vector3 = cast.position.getComponent(0);
-    const hit_depth: f32 = cast.t_ray[0];
-
-    if (hit_depth == std.math.floatMax(f32)) {
-        line_color = .new(1, 0, 0, 1);
-    }
-
-    if (is_test_cast) {
-        pushDebugLine(
-            solution,
-            cast_position,
-            hit_position,
-            line_color,
-        );
-        pushDebugLine(
-            solution,
-            cast_position,
-            cast_position.plus(.new(0, 0, 0.025)),
-            .new(0, 1, 1, 1),
-        );
-        pushDebugLine(
-            solution,
-            cast_position,
-            cast_position.plus(cast_direction.scaledTo(0.1)),
-            .new(1, 0, 1, 1),
-        );
-    }
-
-    var oct_offset = getOctahedralOffset(specular_atlas.oct_dimension_coefficient, cast_direction);
-    oct_offset = getOctahedralOffset(specular_atlas.oct_dimension_coefficient, .new(0, 0, 1));
-    if (hit_light) {
-        light_color = light_color.scaledTo(1 - math.clampf01(0.1 * t_max));
-    } else {
-        light_color = .new(0, 0, 0);
-    }
-
-    updateVoxel(specular_atlas, tile, oct_offset, solution.t_update_blend, light_color, hit_depth);
-}
-
 fn testSphere(
     solution: *LightingSolution,
     specular_atlas: *LightAtlas,
@@ -1183,7 +1110,7 @@ fn testSphere(
         var tx: u32 = 1;
         while (tx < (specular_atlas.tile_dimension.x() - 1)) : (tx += 1) {
             var light_c: Color3 = .zero();
-            const sample_direction: Vector3 = directionFromTxTy(specular_atlas.oxy_coefficient, tx, ty);
+            const sample_direction: Vector3 = math.directionFromTxTy(specular_atlas.oxy_coefficient, tx, ty);
 
             if (true) {
                 var light_normal: Vector3 = light_position.minus(box_center_position);
@@ -1376,6 +1303,7 @@ pub fn endLightingComputation(
             @floatCast(@as(f64, @floatFromInt(total_leaves_tested)) / @as(f64, @floatFromInt(total_casts_initiated)));
         var partitions_per_leaf: f32 =
             @floatCast(@as(f64, @floatFromInt(total_partitions_tested)) / @as(f64, @floatFromInt(total_leaves_tested)));
+        var rays_per_probe: u32 = 4 * solution.sampling_spheres[0].sample_direction.len;
 
         DebugInterface.debugBeginDataBlock(@src(), "Lighting");
         {
@@ -1391,11 +1319,40 @@ pub fn endLightingComputation(
             DebugInterface.debugValue(@src(), &partitions_per_cast, "PartitionsPerCast");
             DebugInterface.debugValue(@src(), &leaves_per_cast, "LeavesPerCast");
             DebugInterface.debugValue(@src(), &partitions_per_leaf, "PartitionsPerLeaf");
+            DebugInterface.debugValue(@src(), &rays_per_probe, "RaysPerProbe");
         }
         DebugInterface.debugEndDataBlock(@src());
 
-        _ = group.getCurrentQuads(solution.debug_line_count, group.white_texture);
         const white_texture: RendererTexture = group.white_texture;
+
+        if (false) {
+            var sphere_index: u32 = 0;
+            while (sphere_index < LIGHT_SAMPLING_SPHERE_COUNT) : (sphere_index += 1) {
+                var bundle_index: u32 = 0;
+                while (bundle_index < LIGHT_SAMPLING_RAY_BUNDLES_PER_SPHERE) : (bundle_index += 1) {
+                    var ray_index: u32 = 0;
+                    while (ray_index < 4) : (ray_index += 1) {
+                        const radius: Vector3 = .new(0.01, 0.01, 0.01);
+                        var position: Vector3 =
+                            solution.sampling_spheres[sphere_index].sample_direction[bundle_index].getComponent(ray_index);
+
+                        _ = position.setZ(position.z() + 3);
+
+                        group.pushCube(
+                            white_texture,
+                            position,
+                            radius,
+                            handmade.getDebugColor4(4 * bundle_index + ray_index, null),
+                            null,
+                            null,
+                            null,
+                        );
+                    }
+                }
+            }
+        }
+
+        _ = group.getCurrentQuads(solution.debug_line_count, group.white_texture);
         var debug_line_index: u32 = 0;
         while (debug_line_index < solution.debug_line_count) : (debug_line_index += 1) {
             const line: *DebugLine = &solution.debug_lines[debug_line_index];

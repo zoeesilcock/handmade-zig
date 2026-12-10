@@ -240,6 +240,7 @@ const cutscenes = [_]Cutscene{
 };
 
 fn checkForMetaInput(state: *shared.State, input: *shared.GameInput, render_commands: *RenderCommands) bool {
+    _ = render_commands;
     var result: bool = false;
 
     for (&input.controllers) |controller| {
@@ -247,7 +248,7 @@ fn checkForMetaInput(state: *shared.State, input: *shared.GameInput, render_comm
             input.quit_requested = true;
             break;
         } else if (controller.start_button.wasPressed()) {
-            world_mode.playWorld(state, render_commands.max_light_probe_count);
+            world_mode.playWorld(state);
             result = true;
             break;
         }
