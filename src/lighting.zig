@@ -35,6 +35,7 @@ const RenderSetup = renderer.RenderSetup;
 const RenderCommands = renderer.RenderCommands;
 const RendererTexture = renderer.RendererTexture;
 const LightingBox = renderer.LightingBox;
+const LightingBoxFlag = renderer.LightingBoxFlag;
 const MemoryArena = memory.MemoryArena;
 const DebugInterface = debug_interface.DebugInterface;
 const TimedBlock = debug_interface.TimedBlock;
@@ -101,6 +102,7 @@ pub const LightingSolution = struct {
     lighting_enabled: bool,
     accumulation_count: u32 = 0,
     accumulating: bool = false,
+    frame_odd: u32 = 0,
 
     sampling_spheres: [*]LightSamplingSphere,
 
@@ -212,6 +214,7 @@ fn raycast(
     specular_texel: LightAtlasTexel,
     debugging: bool,
 ) void {
+    _ = debugging;
     _ = specular_atlas;
 
     const solution: *LightingSolution = work.solution;
@@ -259,69 +262,79 @@ fn raycast(
         depth -= 1;
         const root_box: *LightingBox = box_stack[depth];
 
-        var source_index: u32 = root_box.first_child_index;
-        while (source_index < (root_box.first_child_index + root_box.child_count)) : (source_index += 1) {
-            const box: *LightingBox = getBox(solution, source_index);
-
-            if (box.child_count > 0) {
-                work.total_partitions_tested += 1;
-            } else {
+        if (root_box.isLeafContainer()) {
+            var source_index: u32 = root_box.first_child_index;
+            while (source_index < (root_box.first_child_index + root_box.child_count)) : (source_index += 1) {
+                const box: *LightingBox = getBox(solution, source_index);
                 work.total_leaves_tested += 1;
+
+                const box_position: V3_4x = .fromVector3(box.position);
+                const box_radius: V3_4x = .fromVector3(box.radius);
+                const box_min: V3_4x = box_position.minus(box_radius);
+                const box_max: V3_4x = box_position.plus(box_radius);
+
+                const t_box_min: V3_4x = box_min.minus(ray_origin).hadamardProduct(inverse_ray_direction);
+                const t_box_max: V3_4x = box_max.minus(ray_origin).hadamardProduct(inverse_ray_direction);
+
+                const t_min3: V3_4x = t_box_min.min(t_box_max);
+                const t_max3: V3_4x = t_box_min.max(t_box_max);
+
+                const t_min: F32_4x = @max(t_min3.x, @max(t_min3.y, t_min3.z));
+                const t_max: F32_4x = @min(t_max3.x, @min(t_max3.y, t_max3.z));
+
+                // const max_pass: Bool_4x = t_max >= @as(F32_4x, zero);
+
+                // const t_inside: Bool_4x = max_pass & (t_min <= @as(F32_4x, zero));
+                // TODO: Do we actually need `(t_min < t_max)` here?
+                const t_valid: Bool_4x = (t_min > @as(F32_4x, zero)) & (t_min < t_max);
+                const mask: Bool_4x = t_valid & (t_min < t_ray);
+                // const close_enough: Bool_4x = mask & (t_min < t_close_enough);
+
+                const is_emission: f32 = if (box.isLight()) 1 else 0;
+                t_ray = @select(f32, mask, t_min, t_ray);
+                hit_box_center = hit_box_center.select(mask, box_position);
+                hit_box_radius = hit_box_radius.select(mask, box_radius);
+                hit_reflection_color =
+                    hit_reflection_color.select(mask, .fromVector3(box.reflection_color.toVector3()));
+                hit_emission = @select(f32, mask, @as(F32_4x, @splat(is_emission)), hit_emission);
             }
+        } else {
+            var source_index: u32 = root_box.first_child_index;
+            while (source_index < (root_box.first_child_index + root_box.child_count)) : (source_index += 1) {
+                const box: *LightingBox = getBox(solution, source_index);
+                work.total_partitions_tested += 1;
 
-            const box_position: V3_4x = .fromVector3(box.position);
-            const box_radius: V3_4x = .fromVector3(box.radius);
-            const box_min: V3_4x = box_position.minus(box_radius);
-            const box_max: V3_4x = box_position.plus(box_radius);
+                const box_position: V3_4x = .fromVector3(box.position);
+                const box_radius: V3_4x = .fromVector3(box.radius);
+                const box_min: V3_4x = box_position.minus(box_radius);
+                const box_max: V3_4x = box_position.plus(box_radius);
 
-            const t_box_min: V3_4x = box_min.minus(ray_origin).hadamardProduct(inverse_ray_direction);
-            const t_box_max: V3_4x = box_max.minus(ray_origin).hadamardProduct(inverse_ray_direction);
+                const t_box_min: V3_4x = box_min.minus(ray_origin).hadamardProduct(inverse_ray_direction);
+                const t_box_max: V3_4x = box_max.minus(ray_origin).hadamardProduct(inverse_ray_direction);
 
-            const t_min3: V3_4x = t_box_min.min(t_box_max);
-            const t_max3: V3_4x = t_box_min.max(t_box_max);
+                const t_min3: V3_4x = t_box_min.min(t_box_max);
+                const t_max3: V3_4x = t_box_min.max(t_box_max);
 
-            const t_min: F32_4x = @max(t_min3.x, @max(t_min3.y, t_min3.z));
-            const t_max: F32_4x = @min(t_max3.x, @min(t_max3.y, t_max3.z));
+                const t_min: F32_4x = @max(t_min3.x, @max(t_min3.y, t_min3.z));
+                const t_max: F32_4x = @min(t_max3.x, @min(t_max3.y, t_max3.z));
 
-            const max_pass: Bool_4x = t_max >= @as(F32_4x, zero);
+                const max_pass: Bool_4x = t_max >= @as(F32_4x, zero);
 
-            var box_color: Color = .new(0, 0, 0, 1);
-
-            // TODO: We probably want t_close_enough to be based on the particular box, such that boxes at the root of
-            // the hierarchy are more likely to be entered than boxes near the leaves.
-            if (simd.anyTrue(max_pass)) {
                 const t_inside: Bool_4x = max_pass & (t_min <= @as(F32_4x, zero));
                 // TODO: Do we actually need `(t_min < t_max)` here?
                 const t_valid: Bool_4x = (t_min > @as(F32_4x, zero)) & (t_min < t_max);
                 const mask: Bool_4x = t_valid & (t_min < t_ray);
                 const close_enough: Bool_4x = mask & (t_min < t_close_enough);
-                const any_closer: bool = simd.anyTrue(mask);
+                // const any_closer: bool = simd.anyTrue(mask);
                 const any_inside: bool = simd.anyTrue(t_inside);
                 const any_close_enough: bool = simd.anyTrue(close_enough);
 
-                // if (box.child_count > 0 and (any_inside or (any_closer and any_close_enough))) {
-                if (box.child_count > 0 and (any_inside or any_close_enough)) {
-                    std.debug.assert(depth < box_stack.len);
-                    box_stack[depth] = box;
-                    depth += 1;
+                // const should_push: bool = any_inside or (any_closer and any_close_enough);
+                const should_push: bool = any_inside or any_close_enough;
+                std.debug.assert(depth < box_stack.len);
 
-                    box_color = .new(1, 0, 1, 1);
-                } else if (any_closer) {
-                    const is_emission: f32 = if (box.is_light != 0) 1 else 0;
-                    t_ray = @select(f32, mask, t_min, t_ray);
-                    hit_box_center = hit_box_center.select(mask, box_position);
-                    hit_box_radius = hit_box_radius.select(mask, box_radius);
-                    hit_reflection_color =
-                        hit_reflection_color.select(mask, .fromVector3(box.reflection_color.toVector3()));
-                    hit_emission = @select(f32, mask, @as(F32_4x, @splat(is_emission)), hit_emission);
-                    work.total_partition_leaves_used += 1;
-
-                    box_color = if (box.child_count > 0) .new(0, 1, 1, 1) else .new(1, 1, 0, 1);
-                }
-            }
-
-            if (debugging) {
-                pushDebugBox(solution, box_min.getComponent(0), box_max.getComponent(0), box_color);
+                box_stack[depth] = if (should_push) box else box_stack[depth];
+                depth = if (should_push) depth + 1 else depth;
             }
         }
     }
@@ -622,8 +635,8 @@ fn fullCast(
     voxel_center_position: Vector3,
     entropy_index: u32,
 ) void {
-    TimedBlock.beginFunction(@src(), .FullCast);
-    defer TimedBlock.endFunction(@src(), .FullCast);
+    // TimedBlock.beginFunction(@src(), .FullCast);
+    // defer TimedBlock.endFunction(@src(), .FullCast);
 
     const solution: *LightingSolution = work.solution;
     const commands: *RenderCommands = work.commands;
@@ -754,8 +767,8 @@ fn fillLightAtlasBorder(atlas: *LightAtlas, x: u32, y: u32, z: u32) void {
 pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *anyopaque) callconv(.c) void {
     _ = queue;
 
-    TimedBlock.beginFunction(@src(), .ComputeLightPropagation);
-    defer TimedBlock.endFunction(@src(), .ComputeLightPropagation);
+    // TimedBlock.beginFunction(@src(), .ComputeLightPropagation);
+    // defer TimedBlock.endFunction(@src(), .ComputeLightPropagation);
 
     const work: *LightingWork = @ptrCast(@alignCast(data));
     const solution: *LightingSolution = work.solution;
@@ -771,111 +784,117 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
 
     const x: u32 = work.voxel_x;
     const voxel_dimension: Vector3u = specular_atlas.voxel_dimension;
+    const x_odd: u32 = (x & 1) ^ solution.frame_odd;
 
     var z: u32 = 0;
     while (z < voxel_dimension.z()) : (z += 1) {
         var y: u32 = 0;
         while (y < voxel_dimension.y()) : (y += 1) {
-            const specular_tile: LightAtlasTexel =
-                specular_atlas.getTileClamped(@intCast(x), @intCast(y), @intCast(z), 0, 0);
+            _ = x_odd;
+            const should_compute: bool = true;
+            // const should_compute: bool = rue(x_odd ^ ((y & 1) ^ (z & 1))) != 0;
+            if (should_compute) {
+                const specular_tile: LightAtlasTexel =
+                    specular_atlas.getTileClamped(@intCast(x), @intCast(y), @intCast(z), 0, 0);
 
-            const voxel_center_position: Vector3 = Vector3.newU(x, y, z).plus(.splat(0.5));
-            const box_center_position: Vector3 = solution.voxel_min_corner_hot.plus(
-                voxel_center_position.hadamardProduct(solution.voxel_cell_dimension),
-            );
+                const voxel_center_position: Vector3 = Vector3.newU(x, y, z).plus(.splat(0.5));
+                const box_center_position: Vector3 = solution.voxel_min_corner_hot.plus(
+                    voxel_center_position.hadamardProduct(solution.voxel_cell_dimension),
+                );
 
-            // if (false) {
-            //     if (isInDebugVoxDim(x, hot_dimension) and
-            //         isInDebugVoxDim(y, hot_dimension) and
-            //         isInDebugVoxDim(z, hot_dimension))
-            //     {
-            //         const box_radius: Vector3 = Vector3.new(1, 1, 1).scaledTo(0.1);
-            //         pushDebugBox(
-            //             solution,
-            //             box_center_position.minus(box_radius),
-            //             box_center_position.plus(box_radius),
-            //             .new(1, 1, 1, 1),
-            //         );
-            //     }
-            // }
+                // if (false) {
+                //     if (isInDebugVoxDim(x, hot_dimension) and
+                //         isInDebugVoxDim(y, hot_dimension) and
+                //         isInDebugVoxDim(z, hot_dimension))
+                //     {
+                //         const box_radius: Vector3 = Vector3.new(1, 1, 1).scaledTo(0.1);
+                //         pushDebugBox(
+                //             solution,
+                //             box_center_position.minus(box_radius),
+                //             box_center_position.plus(box_radius),
+                //             .new(1, 1, 1, 1),
+                //         );
+                //     }
+                // }
 
-            if (TEST_SPHERE) {
-                testSphere(solution, specular_atlas, specular_tile, box_center_position);
-            } else {
-                fullCast(work, specular_tile, box_center_position, entropy_index);
-            }
-
-            const diffuse_tile: LightAtlasTexel =
-                diffuse_atlas.getTileClamped(@intCast(x), @intCast(y), @intCast(z), 0, 0);
-
-            var ty: u32 = 1;
-            while (ty < (diffuse_atlas.tile_dimension.y() - 1)) : (ty += 1) {
-                const diffuse_texel: LightAtlasTexel = diffuse_atlas.getOffsetFromTexel(diffuse_tile, 1, ty);
-                const dest_color: [*]align(1) V3_4x = @ptrCast(diffuse_texel.value);
-
-                var tx4: u32 = 0;
-                while (tx4 < ((diffuse_atlas.tile_dimension.x() - 2) / 4)) : (tx4 += 1) {
-                    var light_color: V3_4x = .splat(@splat(0));
-                    const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty - 1][tx4];
-
-                    var sy: u32 = 0;
-                    while (sy < (specular_atlas.tile_dimension.y() - 2)) : (sy += 1) {
-                        const specular_texel: LightAtlasTexel =
-                            specular_atlas.getOffsetFromTexel(specular_tile, 1, sy + 1);
-
-                        const texel_value: [*]align(1) F32_4x = @ptrCast(specular_texel.value);
-                        const s0: F32_4x = simd.loadF32_4x(texel_value + 0);
-                        const s1: F32_4x = simd.loadF32_4x(texel_value + 1);
-                        const s2: F32_4x = simd.loadF32_4x(texel_value + 2);
-
-                        const s3: F32_4x = simd.loadF32_4x(texel_value + 3);
-                        const s4: F32_4x = simd.loadF32_4x(texel_value + 4);
-                        const s5: F32_4x = simd.loadF32_4x(texel_value + 5);
-
-                        light_color.x += weights.weights[sy][0] * simd.broadcast4x(s0, 0);
-                        light_color.y += weights.weights[sy][0] * simd.broadcast4x(s0, 1);
-                        light_color.z += weights.weights[sy][0] * simd.broadcast4x(s0, 2);
-
-                        light_color.x += weights.weights[sy][1] * simd.broadcast4x(s0, 3);
-                        light_color.y += weights.weights[sy][1] * simd.broadcast4x(s1, 0);
-                        light_color.z += weights.weights[sy][1] * simd.broadcast4x(s1, 1);
-
-                        light_color.x += weights.weights[sy][2] * simd.broadcast4x(s1, 2);
-                        light_color.y += weights.weights[sy][2] * simd.broadcast4x(s1, 3);
-                        light_color.z += weights.weights[sy][2] * simd.broadcast4x(s2, 0);
-
-                        light_color.x += weights.weights[sy][3] * simd.broadcast4x(s2, 1);
-                        light_color.y += weights.weights[sy][3] * simd.broadcast4x(s2, 2);
-                        light_color.z += weights.weights[sy][3] * simd.broadcast4x(s2, 3);
-
-                        light_color.x += weights.weights[sy][4] * simd.broadcast4x(s3, 0);
-                        light_color.y += weights.weights[sy][4] * simd.broadcast4x(s3, 1);
-                        light_color.z += weights.weights[sy][4] * simd.broadcast4x(s3, 2);
-
-                        light_color.x += weights.weights[sy][5] * simd.broadcast4x(s3, 3);
-                        light_color.y += weights.weights[sy][5] * simd.broadcast4x(s4, 0);
-                        light_color.z += weights.weights[sy][5] * simd.broadcast4x(s4, 1);
-
-                        light_color.x += weights.weights[sy][6] * simd.broadcast4x(s4, 2);
-                        light_color.y += weights.weights[sy][6] * simd.broadcast4x(s4, 3);
-                        light_color.z += weights.weights[sy][6] * simd.broadcast4x(s5, 0);
-
-                        light_color.x += weights.weights[sy][7] * simd.broadcast4x(s5, 1);
-                        light_color.y += weights.weights[sy][7] * simd.broadcast4x(s5, 2);
-                        light_color.z += weights.weights[sy][7] * simd.broadcast4x(s5, 3);
-                    }
-
-                    light_color = light_color.transpose();
-
-                    dest_color[tx4] = light_color;
+                if (TEST_SPHERE) {
+                    testSphere(solution, specular_atlas, specular_tile, box_center_position);
+                } else {
+                    fullCast(work, specular_tile, box_center_position, entropy_index);
                 }
+
+                const diffuse_tile: LightAtlasTexel =
+                    diffuse_atlas.getTileClamped(@intCast(x), @intCast(y), @intCast(z), 0, 0);
+
+                var ty: u32 = 1;
+                while (ty < (diffuse_atlas.tile_dimension.y() - 1)) : (ty += 1) {
+                    const diffuse_texel: LightAtlasTexel = diffuse_atlas.getOffsetFromTexel(diffuse_tile, 1, ty);
+                    const dest_color: [*]align(1) V3_4x = @ptrCast(diffuse_texel.value);
+
+                    var tx4: u32 = 0;
+                    while (tx4 < ((diffuse_atlas.tile_dimension.x() - 2) / 4)) : (tx4 += 1) {
+                        var light_color: V3_4x = .splat(@splat(0));
+                        const weights: *DiffuseWeightMap = &solution.diffuse_weight_map[ty - 1][tx4];
+
+                        var sy: u32 = 0;
+                        while (sy < (specular_atlas.tile_dimension.y() - 2)) : (sy += 1) {
+                            const specular_texel: LightAtlasTexel =
+                                specular_atlas.getOffsetFromTexel(specular_tile, 1, sy + 1);
+
+                            const texel_value: [*]align(1) F32_4x = @ptrCast(specular_texel.value);
+                            const s0: F32_4x = simd.loadF32_4x(texel_value + 0);
+                            const s1: F32_4x = simd.loadF32_4x(texel_value + 1);
+                            const s2: F32_4x = simd.loadF32_4x(texel_value + 2);
+
+                            const s3: F32_4x = simd.loadF32_4x(texel_value + 3);
+                            const s4: F32_4x = simd.loadF32_4x(texel_value + 4);
+                            const s5: F32_4x = simd.loadF32_4x(texel_value + 5);
+
+                            light_color.x += weights.weights[sy][0] * simd.broadcast4x(s0, 0);
+                            light_color.y += weights.weights[sy][0] * simd.broadcast4x(s0, 1);
+                            light_color.z += weights.weights[sy][0] * simd.broadcast4x(s0, 2);
+
+                            light_color.x += weights.weights[sy][1] * simd.broadcast4x(s0, 3);
+                            light_color.y += weights.weights[sy][1] * simd.broadcast4x(s1, 0);
+                            light_color.z += weights.weights[sy][1] * simd.broadcast4x(s1, 1);
+
+                            light_color.x += weights.weights[sy][2] * simd.broadcast4x(s1, 2);
+                            light_color.y += weights.weights[sy][2] * simd.broadcast4x(s1, 3);
+                            light_color.z += weights.weights[sy][2] * simd.broadcast4x(s2, 0);
+
+                            light_color.x += weights.weights[sy][3] * simd.broadcast4x(s2, 1);
+                            light_color.y += weights.weights[sy][3] * simd.broadcast4x(s2, 2);
+                            light_color.z += weights.weights[sy][3] * simd.broadcast4x(s2, 3);
+
+                            light_color.x += weights.weights[sy][4] * simd.broadcast4x(s3, 0);
+                            light_color.y += weights.weights[sy][4] * simd.broadcast4x(s3, 1);
+                            light_color.z += weights.weights[sy][4] * simd.broadcast4x(s3, 2);
+
+                            light_color.x += weights.weights[sy][5] * simd.broadcast4x(s3, 3);
+                            light_color.y += weights.weights[sy][5] * simd.broadcast4x(s4, 0);
+                            light_color.z += weights.weights[sy][5] * simd.broadcast4x(s4, 1);
+
+                            light_color.x += weights.weights[sy][6] * simd.broadcast4x(s4, 2);
+                            light_color.y += weights.weights[sy][6] * simd.broadcast4x(s4, 3);
+                            light_color.z += weights.weights[sy][6] * simd.broadcast4x(s5, 0);
+
+                            light_color.x += weights.weights[sy][7] * simd.broadcast4x(s5, 1);
+                            light_color.y += weights.weights[sy][7] * simd.broadcast4x(s5, 2);
+                            light_color.z += weights.weights[sy][7] * simd.broadcast4x(s5, 3);
+                        }
+
+                        light_color = light_color.transpose();
+
+                        dest_color[tx4] = light_color;
+                    }
+                }
+
+                fillLightAtlasBorder(diffuse_atlas, x, y, z);
+                fillLightAtlasBorder(specular_atlas, x, y, z);
+
+                // TODO: Check this as a source of entropy.
+                entropy_index +%= 234987;
             }
-
-            fillLightAtlasBorder(diffuse_atlas, x, y, z);
-            fillLightAtlasBorder(specular_atlas, x, y, z);
-
-            // TODO: Check this as a source of entropy.
-            entropy_index +%= 234987;
         }
     }
 }
@@ -890,72 +909,76 @@ fn splitBox(
 ) void {
     var source_count: u16 = source_count_in;
     var dimension_index: u32 = dimension_index_in;
+    var actually_split: bool = false;
 
     if (source_count > 4) {
         var attempt: u32 = 0;
         while (attempt < 3) : (attempt += 1) {
             var next_dimension_index: u32 = 0;
 
-            if (true) {
-                // One-plane case (k-d-tree-like).
-                var class_direction: Vector3 = .zero();
-                class_direction.setValueAt(dimension_index, 1.0);
-                const class_distance: f32 = class_direction.dotProduct(parent_box.position);
+            // One-plane case (k-d-tree-like).
+            var class_direction: Vector3 = .zero();
+            class_direction.setValueAt(dimension_index, 1.0);
+            const class_distance: f32 = class_direction.dotProduct(parent_box.position);
 
-                var count_a: u16 = 0;
-                var count_b: u16 = 0;
-                var bounds_a: Rectangle3 = Rectangle3.invertedInfinity();
-                var bounds_b: Rectangle3 = Rectangle3.invertedInfinity();
-                var reflection_color_a: Color3 = .zero();
-                var reflection_color_b: Color3 = .zero();
+            var count_a: u16 = 0;
+            var count_b: u16 = 0;
+            var bounds_a: Rectangle3 = Rectangle3.invertedInfinity();
+            var bounds_b: Rectangle3 = Rectangle3.invertedInfinity();
+            var reflection_color_a: Color3 = .zero();
+            var reflection_color_b: Color3 = .zero();
 
-                var source_index: u16 = 0;
-                while (source_index < source_count) : (source_index += 1) {
-                    const box_reference: u16 = source[source_index];
-                    const box: *LightingBox = @ptrCast(solution.boxes + box_reference);
+            var source_index: u16 = 0;
+            while (source_index < source_count) : (source_index += 1) {
+                const box_reference: u16 = source[source_index];
+                const box: *LightingBox = @ptrCast(solution.boxes + box_reference);
 
-                    var box_rect: Rectangle3 = Rectangle3.fromCenterHalfDimension(box.position, box.radius);
-                    if (class_direction.dotProduct(box.position) < class_distance) {
-                        dest[count_a] = box_reference;
-                        bounds_a = bounds_a.getUnionWith(&box_rect);
-                        reflection_color_a = reflection_color_a.plus(box.reflection_color);
-                        count_a += 1;
-                    } else {
-                        dest[(source_count - 1) - count_b] = box_reference;
-                        bounds_b = bounds_b.getUnionWith(&box_rect);
-                        reflection_color_b = reflection_color_b.plus(box.reflection_color);
-                        count_b += 1;
-                    }
+                var box_rect: Rectangle3 = Rectangle3.fromCenterHalfDimension(box.position, box.radius);
+                if (class_direction.dotProduct(box.position) < class_distance) {
+                    dest[count_a] = box_reference;
+                    bounds_a = bounds_a.getUnionWith(&box_rect);
+                    reflection_color_a = reflection_color_a.plus(box.reflection_color);
+                    count_a += 1;
+                } else {
+                    dest[(source_count - 1) - count_b] = box_reference;
+                    bounds_b = bounds_b.getUnionWith(&box_rect);
+                    reflection_color_b = reflection_color_b.plus(box.reflection_color);
+                    count_b += 1;
                 }
+            }
 
-                next_dimension_index = @mod(dimension_index + 1, 3);
+            next_dimension_index = @mod(dimension_index + 1, 3);
 
-                if (count_a > 0 and count_b > 0) {
-                    const child_box_a_at: u16 = addBoxStorage(solution);
-                    var child_box_a: *LightingBox = @ptrCast(solution.boxes + child_box_a_at);
-                    child_box_a.position = bounds_a.getCenter();
-                    child_box_a.radius = bounds_a.getRadius();
-                    child_box_a.reflection_color = reflection_color_a.scaledTo(1 / @as(f32, @floatFromInt(count_a)));
-                    splitBox(solution, child_box_a, count_a, dest, source, next_dimension_index);
+            if (count_a > 0 and count_b > 0) {
+                const child_box_a_at: u16 = addBoxStorage(solution);
+                var child_box_a: *LightingBox = @ptrCast(solution.boxes + child_box_a_at);
+                child_box_a.position = bounds_a.getCenter();
+                child_box_a.radius = bounds_a.getRadius();
+                child_box_a.reflection_color = reflection_color_a.scaledTo(1 / @as(f32, @floatFromInt(count_a)));
+                splitBox(solution, child_box_a, count_a, dest, source, next_dimension_index);
 
-                    const child_box_b_at: u16 = addBoxStorage(solution);
-                    var child_box_b: *LightingBox = @ptrCast(solution.boxes + child_box_b_at);
-                    child_box_b.position = bounds_b.getCenter();
-                    child_box_b.radius = bounds_b.getRadius();
-                    child_box_b.reflection_color = reflection_color_b.scaledTo(1 / @as(f32, @floatFromInt(count_b)));
-                    splitBox(solution, child_box_b, count_b, dest + count_a, source, next_dimension_index);
+                const child_box_b_at: u16 = addBoxStorage(solution);
+                var child_box_b: *LightingBox = @ptrCast(solution.boxes + child_box_b_at);
+                child_box_b.position = bounds_b.getCenter();
+                child_box_b.radius = bounds_b.getRadius();
+                child_box_b.reflection_color = reflection_color_b.scaledTo(1 / @as(f32, @floatFromInt(count_b)));
+                splitBox(solution, child_box_b, count_b, dest + count_a, source, next_dimension_index);
 
-                    source_count = 2;
-                    source[0] = child_box_a_at;
-                    source[1] = child_box_b_at;
-                    break;
-                }
-            } else {
-                // Two-plane case (quad-tree-like).
+                source_count = 2;
+                source[0] = child_box_a_at;
+                source[1] = child_box_b_at;
+                actually_split = true;
+                break;
             }
 
             dimension_index = next_dimension_index;
         }
+    }
+
+    if (actually_split) {
+        parent_box.is_light_is_leaf_container &= ~@backingInt(LightingBoxFlag.IsLeafContainer);
+    } else {
+        parent_box.is_light_is_leaf_container |= @backingInt(LightingBoxFlag.IsLeafContainer);
     }
 
     parent_box.child_count = @intCast(source_count);
@@ -984,7 +1007,7 @@ fn buildSpatialPartitionForLighting(solution: *LightingSolution) void {
     defer TimedBlock.endFunction(@src(), .BuildSpatialPartitionForLighting);
 
     const actual_box_count: u16 = solution.box_count;
-    var actual_light_count: u16 = 0;
+    const actual_light_count: u16 = 0;
 
     var occluder_bounds: Rectangle3 = Rectangle3.invertedInfinity();
     var light_bounds: Rectangle3 = Rectangle3.invertedInfinity();
@@ -994,11 +1017,6 @@ fn buildSpatialPartitionForLighting(solution: *LightingSolution) void {
         solution.scratch_a[box_index] = box_index;
         var box_rect: Rectangle3 = Rectangle3.fromCenterHalfDimension(box.position, box.radius);
         occluder_bounds = occluder_bounds.getUnionWith(&box_rect);
-        if (box.is_light != 0) {
-            light_bounds = light_bounds.getUnionWith(&box_rect);
-            solution.scratch_c[actual_light_count] = box_index;
-            actual_light_count += 1;
-        }
     }
 
     solution.root_box_index = addBoxReference(solution, addBoxStorage(solution));
@@ -1226,8 +1244,8 @@ pub fn endLightingComputation(
     group: *RenderGroup,
     lighting_queue: *shared.PlatformWorkQueue,
 ) void {
-    TimedBlock.beginFunction(@src(), .LightingTest);
-    defer TimedBlock.endFunction(@src(), .LightingTest);
+    TimedBlock.beginFunction(@src(), .EndLightingComputation);
+    defer TimedBlock.endFunction(@src(), .EndLightingComputation);
 
     if (solution.lighting_enabled) {
         const diffuse_atlas: *LightAtlas = &group.commands.diffuse_light_atlas;
@@ -1359,5 +1377,7 @@ pub fn endLightingComputation(
 
             group.pushLineSegment(white_texture, line.from_position, line.color, line.to_position, line.color, 0.01);
         }
+
+        solution.frame_odd = solution.frame_odd ^ 1;
     }
 }

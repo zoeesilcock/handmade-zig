@@ -228,6 +228,11 @@ pub const RendererTexture = extern union {
     }
 };
 
+pub const LightingBoxFlag = enum(u8) {
+    IsLeafContainer = 0x1,
+    IsLight = 0x2,
+};
+
 pub const LightingBox = extern struct {
     // TODO: It may be that min/max is a better thing than position/radius, so we should look at that and see.
     position: Vector3,
@@ -237,7 +242,15 @@ pub const LightingBox = extern struct {
     // TODO: Do we really want in-line spatial hierarchy like this? It seems like it could just be out-of-band.
     first_child_index: u16,
     child_count: u8 = 0,
-    is_light: u8 = 0,
+    is_light_is_leaf_container: u8 = 0,
+
+    pub fn isLight(self: *LightingBox) bool {
+        return (self.is_light_is_leaf_container & @backingInt(LightingBoxFlag.IsLight)) != 0;
+    }
+
+    pub fn isLeafContainer(self: *LightingBox) bool {
+        return (self.is_light_is_leaf_container & @backingInt(LightingBoxFlag.IsLeafContainer)) != 0;
+    }
 };
 
 pub const RenderCommands = extern struct {
@@ -934,7 +947,7 @@ pub const RenderGroup = extern struct {
             box.position = position;
             box.radius = radius;
             box.reflection_color = color.rgb();
-            box.is_light = 0;
+            box.is_light_is_leaf_container = 0;
             box.child_count = 0;
             box.first_child_index = 0;
         }
@@ -955,7 +968,7 @@ pub const RenderGroup = extern struct {
             box.position = position;
             box.radius = radius;
             box.reflection_color = emission;
-            box.is_light = 1;
+            box.is_light_is_leaf_container = @backingInt(LightingBoxFlag.IsLight);
             box.child_count = 0;
             box.first_child_index = 0;
         }
