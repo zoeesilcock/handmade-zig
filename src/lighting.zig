@@ -11,6 +11,7 @@ const intrinsics = @import("intrinsics.zig");
 const random = @import("random.zig");
 const handmade = @import("handmade.zig");
 const sampling_spheres = @import("sampling_spheres_generated.zig");
+const debug = @import("debug.zig");
 const debug_interface = @import("debug_interface.zig");
 const std = @import("std");
 
@@ -34,7 +35,7 @@ const RenderGroup = renderer.RenderGroup;
 const RenderSetup = renderer.RenderSetup;
 const RenderCommands = renderer.RenderCommands;
 const RendererTexture = renderer.RendererTexture;
-const LightingBox = renderer.LightingBox;
+pub const LightingBox = renderer.LightingBox;
 const LightingBoxFlag = renderer.LightingBoxFlag;
 const MemoryArena = memory.MemoryArena;
 const DebugInterface = debug_interface.DebugInterface;
@@ -118,7 +119,7 @@ pub const LightingSolution = struct {
     last_origin_position: WorldPosition,
 };
 
-const LightingWork = extern struct {
+pub const LightingWork = extern struct {
     solution: *LightingSolution,
     commands: *RenderCommands,
 
@@ -205,7 +206,7 @@ fn addBoxStorage(solution: *LightingSolution) u16 {
     return @intCast(result);
 }
 
-fn raycast(
+pub fn raycast(
     work: *LightingWork,
     ray_origin: V3_4x,
     ray_direction: V3_4x,
@@ -767,8 +768,8 @@ fn fillLightAtlasBorder(atlas: *LightAtlas, x: u32, y: u32, z: u32) void {
 pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *anyopaque) callconv(.c) void {
     _ = queue;
 
-    // TimedBlock.beginFunction(@src(), .ComputeLightPropagation);
-    // defer TimedBlock.endFunction(@src(), .ComputeLightPropagation);
+    TimedBlock.beginFunction(@src(), .ComputeLightPropagation);
+    defer TimedBlock.endFunction(@src(), .ComputeLightPropagation);
 
     const work: *LightingWork = @ptrCast(@alignCast(data));
     const solution: *LightingSolution = work.solution;
@@ -1002,9 +1003,13 @@ fn calculateReflectionColor(solution: *LightingSolution, root_box: *LightingBox)
     root_box.reflection_color = reflection_color;
 }
 
-fn buildSpatialPartitionForLighting(solution: *LightingSolution) void {
+pub fn buildSpatialPartitionForLighting(solution: *LightingSolution) void {
     TimedBlock.beginFunction(@src(), .BuildSpatialPartitionForLighting);
     defer TimedBlock.endFunction(@src(), .BuildSpatialPartitionForLighting);
+
+    if (false) {
+        debug.dumpData("debug/lightbox.dump", solution.box_count * @sizeOf(LightingBox), solution.boxes);
+    }
 
     const actual_box_count: u16 = solution.box_count;
     const actual_light_count: u16 = 0;
@@ -1265,8 +1270,7 @@ pub fn endLightingComputation(
         // From the linear blend coeeficient t_irradiance_preservation between the two successive frames of irradiance data,
         // we "derive" two coefficients, one for the multiplication at the end that renormalizes, and one for the new ray
         // contributions. This is to avoid pre-multiplying the existing probes in a first pass.
-        const t_irradiance_preservation: f32 = 8.0 / 60.0;
-        solution.t_update_blend = t_irradiance_preservation;
+        solution.t_update_blend = 8.0 / 60.0;
 
         // When doing long-term accumulation for testing, we turn off the linear blend and instead just set the
         // coefficients for long-term averaging.

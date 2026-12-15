@@ -25,7 +25,9 @@ pub const asset = @import("asset.zig");
 pub const image = @import("image.zig");
 pub const simd = @import("simd.zig");
 pub const random = @import("random.zig");
+pub const lighting = @import("lighting.zig");
 pub const light_atlas = @import("light_atlas.zig");
+pub const sampling_spheres = @import("sampling_spheres_generated.zig");
 const audio = @import("audio.zig");
 const cutscene = @import("cutscene.zig");
 const debug = @import("debug.zig");
@@ -983,6 +985,7 @@ pub const PlatformFileTypes = enum(u32) {
     AssetFile,
     SaveGameFile,
     HHT,
+    Dump,
 };
 
 pub const PlatformMemoryBlockFlags = enum(u64) {

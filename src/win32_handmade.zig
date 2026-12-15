@@ -285,6 +285,10 @@ fn getAllFilesOfTypeBegin(file_type: shared.PlatformFileTypes) callconv(.c) shar
             stem = win32.L("tags\\");
             wildcard = win32.L("tags\\*.hht");
         },
+        shared.PlatformFileTypes.Dump => {
+            stem = win32.L("debug\\");
+            wildcard = win32.L("debug\\*.dump");
+        },
     }
 
     var stem_size: usize = 0;

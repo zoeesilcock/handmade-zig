@@ -24,6 +24,7 @@ const Package = enum(u32) {
     TestPNG,
     RendererTest,
     GenerateSamplingSpheres,
+    LightingProfiler,
 };
 
 pub fn build(b: *std.Build) void {
@@ -97,6 +98,10 @@ pub fn build(b: *std.Build) void {
 
     if (package == .All or package == .GenerateSamplingSpheres) {
         addGenerateSamplingSpheres(b, build_options, target, optimize);
+    }
+
+    if (package == .All or package == .LightingProfiler) {
+        addLightingProfiler(b, build_options, target, optimize);
     }
 }
 
@@ -609,4 +614,48 @@ fn addGenerateSamplingSpheres(
     run_generate_sampling_spheres.addPassthruArgs();
     const generate_sampling_spheres_run_step = b.step("generate-sampling-spheres", "Run the generate sampling spheres tool");
     generate_sampling_spheres_run_step.dependOn(&run_generate_sampling_spheres.step);
+}
+
+fn addLightingProfiler(
+    b: *std.Build,
+    build_options: *std.Build.Step.Options,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const shared_module = b.createModule(.{
+        .root_source_file = b.path("src/shared.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const lighting_profiler_exe = b.addExecutable(.{
+        .name = "lighting-profiler",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/lighting_profiler.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    lighting_profiler_exe.stack_size = 0x800000; // 1MB.
+
+    _ = build_options;
+    const own_options = b.addOptions();
+    own_options.addOption(Package, "package", .LightingProfiler);
+    own_options.addOption(bool, "internal", false);
+    own_options.addOption(bool, "slow", false);
+
+    lighting_profiler_exe.root_module.addOptions("build_options", own_options);
+    shared_module.addOptions("build_options", own_options);
+    lighting_profiler_exe.root_module.addImport("shared", shared_module);
+
+    const zigwin32 = b.dependency("zigwin32", .{}).module("win32");
+    lighting_profiler_exe.root_module.addImport("win32", zigwin32);
+
+    b.installArtifact(lighting_profiler_exe);
+
+    // Allow running asset builder from build command.
+    const run_lighting_profiler = b.addRunArtifact(lighting_profiler_exe);
+    run_lighting_profiler.addPassthruArgs();
+    const lighting_profiler_run_step = b.step("run-lighting-profiler", "Run the lighting profiler tool");
+    lighting_profiler_run_step.dependOn(&run_lighting_profiler.step);
 }

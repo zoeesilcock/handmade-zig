@@ -3009,3 +3009,23 @@ pub fn frameEnd(
         }
     }
 }
+
+pub fn dumpData(file_name: [*:0]const u8, dump_size: usize, dump_data: *anyopaque) void {
+    var file_group = shared.platform.getAllFilesOfTypeBegin(.Dump);
+    defer shared.platform.getAllFilesOfTypeEnd(&file_group);
+
+    const dump_file: ?*shared.PlatformFileInfo = shared.platform.getFileByPath(
+        &file_group,
+        file_name,
+        @backingInt(shared.OpenFileModeFlags.Write),
+    );
+    if (dump_file) |file_info| {
+        var file_handle: shared.PlatformFileHandle = shared.platform.openFile(
+            &file_group,
+            file_info,
+            @backingInt(shared.OpenFileModeFlags.Write),
+        );
+        shared.platform.writeDataToFile(&file_handle, 0, dump_size, dump_data);
+        shared.platform.closeFile(&file_handle);
+    }
+}
