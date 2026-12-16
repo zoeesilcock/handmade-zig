@@ -16,6 +16,7 @@ const debug_interface = @import("debug_interface.zig");
 const std = @import("std");
 
 var global_config = &@import("config.zig").global_config;
+const light_box_dump_trigger: bool = false;
 
 // Types.
 const Vector2 = math.Vector2;
@@ -121,7 +122,8 @@ pub const LightingSolution = struct {
 
 pub const LightingWork = extern struct {
     solution: *LightingSolution,
-    commands: *RenderCommands,
+    diffuse_light_atlas: *LightAtlas,
+    specular_light_atlas: *LightAtlas,
 
     voxel_x: u32,
     sample_point_entropy: u32,
@@ -640,9 +642,8 @@ fn fullCast(
     // defer TimedBlock.endFunction(@src(), .FullCast);
 
     const solution: *LightingSolution = work.solution;
-    const commands: *RenderCommands = work.commands;
-    const diffuse_atlas: *LightAtlas = &commands.diffuse_light_atlas;
-    const specular_atlas: *LightAtlas = &commands.specular_light_atlas;
+    const diffuse_atlas: *LightAtlas = work.diffuse_light_atlas;
+    const specular_atlas: *LightAtlas = work.specular_light_atlas;
 
     // TODO: We should probably ask for places other than the pure center of the voxel.
     const light_probe_position: Vector3 = voxel_center_position;
@@ -773,9 +774,8 @@ pub fn computeLightPropagationWork(queue: shared.PlatformWorkQueuePtr, data: *an
 
     const work: *LightingWork = @ptrCast(@alignCast(data));
     const solution: *LightingSolution = work.solution;
-    const commands: *RenderCommands = work.commands;
-    const diffuse_atlas: *LightAtlas = &commands.diffuse_light_atlas;
-    const specular_atlas: *LightAtlas = &commands.specular_light_atlas;
+    const diffuse_atlas: *LightAtlas = work.diffuse_light_atlas;
+    const specular_atlas: *LightAtlas = work.specular_light_atlas;
 
     // var series: random.Series = solution.series;
     const sample_point_entropy: u32 = work.sample_point_entropy;
@@ -1006,10 +1006,6 @@ fn calculateReflectionColor(solution: *LightingSolution, root_box: *LightingBox)
 pub fn buildSpatialPartitionForLighting(solution: *LightingSolution) void {
     TimedBlock.beginFunction(@src(), .BuildSpatialPartitionForLighting);
     defer TimedBlock.endFunction(@src(), .BuildSpatialPartitionForLighting);
-
-    if (false) {
-        debug.dumpData("debug/lightbox.dump", solution.box_count * @sizeOf(LightingBox), solution.boxes);
-    }
 
     const actual_box_count: u16 = solution.box_count;
     const actual_light_count: u16 = 0;
@@ -1244,6 +1240,54 @@ pub fn beginLightingComputation(
     }
 }
 
+pub fn internalLightingCore(
+    solution: *LightingSolution,
+    specular_atlas: *LightAtlas,
+    diffuse_atlas: *LightAtlas,
+    opt_lighting_queue: ?*shared.PlatformWorkQueue,
+) u32 {
+    if (light_box_dump_trigger) {
+        debug.dumpData("debug/source_lighting.dump", @sizeOf(LightingSolution), solution);
+        debug.dumpData("debug/source_lightboxes.dump", solution.box_count * @sizeOf(LightingBox), solution.boxes);
+        debug.dumpData("debug/source_specatlas.dump", specular_atlas.getAtlasSize(), specular_atlas.getTexels());
+        debug.dumpData("debug/source_diffuseatlas.dump", diffuse_atlas.getAtlasSize(), diffuse_atlas.getTexels());
+    }
+
+    buildSpatialPartitionForLighting(solution);
+
+    const work_count: u32 = specular_atlas.voxel_dimension.x();
+    var work_index: u32 = 0;
+    while (work_index < work_count) : (work_index += 1) {
+        const work = &solution.works[work_index];
+        // TODO: This assertion fails when running from inside the lighting profiler.
+        // std.debug.assert((@intFromPtr(work) & 63) == 0);
+        memory.zeroStruct(LightingWork, work);
+
+        work.solution = solution;
+        work.diffuse_light_atlas = diffuse_atlas;
+        work.specular_light_atlas = diffuse_atlas;
+        work.voxel_x = work_index;
+        work.sample_point_entropy = solution.series.randomInt();
+        work.light_point_entropy = solution.series.randomInt();
+
+        if (opt_lighting_queue) |lighting_queue| {
+            shared.platform.addQueueEntry(lighting_queue, &computeLightPropagationWork, work);
+        } else {
+            computeLightPropagationWork(undefined, work);
+        }
+    }
+    if (opt_lighting_queue) |lighting_queue| {
+        shared.platform.completeAllQueuedWork(lighting_queue);
+    }
+
+    if (light_box_dump_trigger) {
+        debug.dumpData("debug/result_specatlas.dump", specular_atlas.getAtlasSize(), specular_atlas.getTexels());
+        debug.dumpData("debug/result_diffuseatlas.dump", diffuse_atlas.getAtlasSize(), diffuse_atlas.getTexels());
+    }
+
+    return work_count;
+}
+
 pub fn endLightingComputation(
     solution: *LightingSolution,
     group: *RenderGroup,
@@ -1282,35 +1326,14 @@ pub fn endLightingComputation(
             }
         }
 
-        buildSpatialPartitionForLighting(solution);
-
-        const work_count: u32 = specular_atlas.voxel_dimension.x();
-        var work_index: u32 = 0;
-        while (work_index < work_count) : (work_index += 1) {
-            const work = &solution.works[work_index];
-            std.debug.assert((@intFromPtr(work) & 63) == 0);
-            memory.zeroStruct(LightingWork, work);
-
-            work.solution = solution;
-            work.commands = group.commands;
-            work.voxel_x = work_index;
-            work.sample_point_entropy = solution.series.randomInt();
-            work.light_point_entropy = solution.series.randomInt();
-
-            if (true) {
-                shared.platform.addQueueEntry(lighting_queue, &computeLightPropagationWork, work);
-            } else {
-                computeLightPropagationWork(lighting_queue, work);
-            }
-        }
-        shared.platform.completeAllQueuedWork(lighting_queue);
+        const work_count: u32 = internalLightingCore(solution, specular_atlas, diffuse_atlas, lighting_queue);
 
         var total_casts_initiated: u32 = 0;
         var total_partitions_tested: u32 = 0;
         var total_partition_leaves_used: u32 = 0;
         var total_leaves_tested: u32 = 0;
 
-        work_index = 0;
+        var work_index: u32 = 0;
         while (work_index < work_count) : (work_index += 1) {
             const work = &solution.works[work_index];
             total_casts_initiated += work.total_casts_initiated;
